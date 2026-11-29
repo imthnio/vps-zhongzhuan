@@ -501,17 +501,31 @@ download_realm() {
 
 install_realm_bin() {
     say_step "安装 realm 二进制文件"
-    # 已经装过且能跑 → 问一句要不要重装，避免手滑覆盖
+    local ver asset tmpdir staged bin_dir
+    asset="$(detect_arch)" || return 1
+    # 先拿最新版本号（查不到就用内置版保底，get_realm_version 内部会提示）。
+    ver="$(get_realm_version)"
+    # 已经装过且能跑 → 先比对版本：已是最新就直接返回，不再问“要不要重装”
+    # （菜单 1 本就是“安装/更新”，已是最新时反复追问只会让人以为卡住了）。
     if [ -x "$BIN_PATH" ] && "$BIN_PATH" --help >/dev/null 2>&1; then
         say_ok "检测到 realm 已经装过了（${BIN_PATH}）"
-        if ! ask_yes "是否重新下载安装（覆盖现有版本）" "n"; then
+        local _cur_ver="" _want_ver="${ver#v}"
+        _cur_ver="$("$BIN_PATH" --version 2>/dev/null | head -n 1 || true)"
+        [ -z "$_cur_ver" ] && _cur_ver="$("$BIN_PATH" --help 2>/dev/null | head -n 1 || true)"
+        if [ -n "$_cur_ver" ] && [[ "$_cur_ver" == *"$_want_ver"* ]]; then
+            say_ok "已是最新版本 ${ver}，无需更新"
+            return 0
+        fi
+        if [ -n "$_cur_ver" ]; then
+            say_info "当前版本：${_cur_ver}；最新版本：${ver}"
+        else
+            say_info "最新版本：${ver}（当前版本无法识别）"
+        fi
+        if ! ask_yes "是否更新到 ${ver}（覆盖现有版本）" "n"; then
             say_info "保留现有版本，跳过下载"
             return 0
         fi
     fi
-    local ver asset tmpdir staged bin_dir
-    asset="$(detect_arch)" || return 1
-    ver="$(get_realm_version)"
     say_info "目标安装包：realm-${asset}.tar.gz（版本 ${ver}）"
     # F9：定期望 SHA256。保底版用内置常量；新版问 GitHub API；都拿不到就明确
     # 告诉用户本次不校验，让用户确认后再装（默认不装）。

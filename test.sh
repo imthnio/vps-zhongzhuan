@@ -690,6 +690,39 @@ eval "$original_get_realm_version"
 eval "$original_download_realm"
 install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; }
 
+# F39: 已是最新版本时 install_realm_bin 直接返回，不问、不下载
+# （菜单 1 选“安装/更新”时，已装最新版反复追问“是否重新下载”会让人以为卡住）
+printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "Realm 2.9.6 (test)"; elif [ "${1:-}" = "--help" ]; then echo "Realm 2.9.6 (test)"; exit 0; fi\nexit 0\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+get_realm_version() { echo "v2.9.6"; }
+ask_yes() { printf 'ASK_YES_CALLED\n' >> "$tmp/f39_ask.log"; return 0; }
+download_realm() { printf 'DOWNLOAD_CALLED\n' >> "$tmp/f39_dl.log"; return 1; }
+rm -f "$tmp/f39_ask.log" "$tmp/f39_dl.log"
+eval "$original_install_realm_bin"
+install_realm_bin >/dev/null 2>&1 || fail 'F39 install_realm_bin failed when already latest'
+[ ! -f "$tmp/f39_ask.log" ] || fail 'F39 prompted user when already latest'
+[ ! -f "$tmp/f39_dl.log" ] || fail 'F39 downloaded when already latest'
+# 版本落后时要问一句，答 y 就下载安装
+printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "Realm 2.9.5 (test)"; elif [ "${1:-}" = "--help" ]; then echo "Realm 2.9.5 (test)"; exit 0; fi\nexit 0\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+download_realm() {
+    local dest="$3"
+    mkdir -p "$tmp/fake-realm-pkg"
+    printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "Realm 2.9.6"; elif [ "${1:-}" = "--help" ]; then echo "Realm 2.9.6"; exit 0; fi\nexit 0\n' > "$tmp/fake-realm-pkg/realm"
+    chmod +x "$tmp/fake-realm-pkg/realm"
+    tar -czf "$dest" -C "$tmp/fake-realm-pkg" realm
+}
+ask_yes() { return 0; }
+install_realm_bin >/dev/null 2>&1 || fail 'F39 install_realm_bin failed when outdated and user said yes'
+"$BIN_PATH" --version 2>/dev/null | grep -q 'Realm 2.9.6' || fail 'F39 outdated binary not updated after yes'
+# 版本落后、答 n 就保留旧版
+printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "Realm 2.9.5 (test)"; elif [ "${1:-}" = "--help" ]; then echo "Realm 2.9.5 (test)"; exit 0; fi\nexit 0\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+ask_yes() { return 1; }
+install_realm_bin >/dev/null 2>&1 || fail 'F39 install_realm_bin failed when outdated and user said no'
+"$BIN_PATH" --version 2>/dev/null | grep -q 'Realm 2.9.5' || fail 'F39 old binary not kept after user said no'
+eval "$original_ask_yes"
+eval "$original_get_realm_version"
+eval "$original_download_realm"
+install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; }
+
 # F20: rules.list 两行同端口，gen_config 失败且旧 config.json 不被覆盖；非法行只警告一次
 printf 'old-config-marker\n' > "$CONF_FILE"
 printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n10000|9.9.9.9|999|dup\n' > "$RULES_FILE"
@@ -1118,4 +1151,4 @@ HOP_RANGE=
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint
 # behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1)\n' 
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1)\n' 

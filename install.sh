@@ -99,7 +99,7 @@ acquire_lock() {
     if ! flock -n "$LOCK_FD" 2>/dev/null; then
         exec {LOCK_FD}>&- 2>/dev/null || true
         LOCK_FD=""
-        say_err "另一个 zhuanfa 会话正在运行（锁：$lock_file），请稍后再试"
+        say_err "另一个 zhuanfa 会话正在运行（锁：${lock_file}），请稍后再试"
         return 2
     fi
     return 0
@@ -276,28 +276,131 @@ is_loopback_addr() {
     return 1
 }
 
-# 通用提问函数：ask "提示语" "默认值" 变量名
-# 用户直接回车 → 用默认值；没给默认值 → 原样收下输入（由调用处再校验）
-ask() {
-    local _ask_prompt="$1" _ask_default="$2" _ask_var="$3"
-    local _ask_input=""
-    if [ -n "$_ask_default" ]; then
-        read -rp "$_ask_prompt [默认: $_ask_default]: " _ask_input || return 1
-        [ -z "$_ask_input" ] && _ask_input="$_ask_default"
-    else
-        read -rp "$_ask_prompt: " _ask_input || return 1
-    fi
-    printf -v "$_ask_var" '%s' "$_ask_input"
+# 去掉首尾空白，并把中文输入法常打出来的全角数字/标点换成半角。
+# 只动两端空白和全角符号，中间的空格留着（跳跃端口用空格分隔）。
+normalize_typed() {
+    local s="${1:-}"
+    s="${s//　/ }"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    s="${s//０/0}"; s="${s//１/1}"; s="${s//２/2}"; s="${s//３/3}"; s="${s//４/4}"
+    s="${s//５/5}"; s="${s//６/6}"; s="${s//７/7}"; s="${s//８/8}"; s="${s//９/9}"
+    s="${s//Ｙ/Y}"; s="${s//ｙ/y}"; s="${s//Ｎ/N}"; s="${s//ｎ/n}"
+    s="${s//，/,}"; s="${s//：/:}"; s="${s//－/-}"; s="${s//–/-}"; s="${s//—/-}"
+    printf '%s' "$s"
 }
 
-# 是/否提问：ask_yes "提示语" "默认(y/n)"，返回 0=是，1=否
+# 去掉答案末尾的句号、问号，避免「是。」被当成看不懂
+strip_tail_punct() {
+    local s="${1:-}" prev
+    while true; do
+        prev="$s"
+        case "$s" in
+            *。) s="${s%。}" ;;
+            *．) s="${s%．}" ;;
+            *.)  s="${s%.}" ;;
+            *！) s="${s%！}" ;;
+            *!)  s="${s%!}" ;;
+            *？) s="${s%？}" ;;
+            *\?) s="${s%\?}" ;;
+            *，) s="${s%，}" ;;
+            *,)  s="${s%,}" ;;
+        esac
+        [ "$s" = "$prev" ] && break
+    done
+    printf '%s' "$s"
+}
+
+# 用户是不是想放弃当前这一步。备注里允许写「取消」，所以只在填地址/端口时用。
+is_quit() {
+    case "$(normalize_typed "${1:-}")" in
+        q|Q|quit|exit|取消) return 0 ;;
+    esac
+    return 1
+}
+
+# 把一句是/否回答收成 y、n 或 ?（看不懂）。空字符串不算，调用方要先处理「直接回车」。
+yn_meaning() {
+    local s low
+    s="$(strip_tail_punct "$(normalize_typed "${1:-}")")"
+    [ -n "$s" ] || { printf '?'; return 0; }
+    low="$(printf '%s' "$s" | tr '[:upper:]' '[:lower:]')"
+    case "$low" in
+        y|yes|是|是的|好|好的|对|对的|要|确认|行|可以|1) printf 'y' ;;
+        n|no|否|不是|不|不要|不用|不好|不行|不对|取消|算了|跳过|0) printf 'n' ;;
+        *) printf '?' ;;
+    esac
+}
+
+# 通用提问：ask "提示语" "默认值" 变量名
+# 直接回车 → 用默认值。提示里写明回车会填进什么，不再只写一个含糊的「默认」。
+# 没给默认值就原样收下（由调用处再校验）。输入结束（Ctrl-D）返回 1。
+ask() {
+    local _ask_prompt="$1" _ask_default="$2" _ask_var="$3"
+    local _ask_input="" _ask_line="" _ask_q=""
+    if [ -n "$_ask_default" ]; then
+        _ask_line="${_ask_prompt} [直接回车 = ${_ask_default}]"
+    else
+        _ask_line="${_ask_prompt}"
+    fi
+    # 问题用黄色，跟上面的蓝色说明分开，光标停在这一行末尾
+    printf '%b%s:%b ' "$C_YELLOW" "$_ask_line" "$C_NC" >&2
+    IFS= read -r _ask_input || return 1
+    _ask_input="$(normalize_typed "$_ask_input")"
+    if [ -z "$_ask_input" ] && [ -n "$_ask_default" ]; then
+        _ask_input="$_ask_default"
+    fi
+    # 不用 printf -v：它在函数里做完 $(...) 之后，bash 3.2 会把值写进自己的局部变量，
+    # 调用方一个字都收不到，向导等于白填。标识符校验后再赋值，避免 eval 被变量名带跑。
+    [[ "$_ask_var" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || return 1
+    printf -v _ask_q '%q' "$_ask_input"
+    eval "${_ask_var}=${_ask_q}"
+}
+
+# 是/否提问：ask_yes "提示语" "默认(y/n)"
+# 返回 0=是，1=否。EOF、超时、非交互下的乱输入都当否（不能在没人应答时误确认）。
+# 交互终端里看不懂就再问，不能把「是」当成否，也不能把打错一个字当成取消整件事。
 ask_yes() {
     local prompt="$1" default="${2:-n}"
-    local hint="y/N" ans=""
-    [ "$default" = "y" ] && hint="Y/n"
-    read -rp "$prompt [$hint]: " ans || return 1
-    [ -z "$ans" ] && ans="$default"
-    [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]]
+    local hint ans meaning
+    if [ "$default" = "y" ]; then
+        hint="回车=是，n 或「否」=不是"
+    else
+        hint="回车=否，y 或「是」=是"
+    fi
+    while true; do
+        printf '%b%s%b [%s]: ' "$C_YELLOW" "$prompt" "$C_NC" "$hint" >&2
+        ans=""
+        if [ -t 0 ]; then
+            IFS= read -r ans || return 1
+        else
+            # 管道/非终端：读一行就走。没有数据不要干等（EOF 立刻返回，空管道最多等 1 秒）
+            IFS= read -r -t 1 ans || return 1
+        fi
+        ans="$(normalize_typed "$ans")"
+        if [ -z "$ans" ]; then
+            [ "$default" = "y" ] && return 0
+            return 1
+        fi
+        meaning="$(yn_meaning "$ans")"
+        case "$meaning" in
+            y) return 0 ;;
+            n) return 1 ;;
+        esac
+        if [ ! -t 0 ]; then
+            return 1
+        fi
+        say_err "没看懂「${ans}」。同意输入 y 或「是」，拒绝输入 n 或「否」。括号里写了直接回车算哪一个。"
+    done
+}
+
+# 操作做完先停住。否则菜单马上重画，把「客户端怎么改」和报错顶出屏幕。
+pause_return() {
+    [ -t 0 ] || return 0
+    echo ""
+    printf '%b%s%b' "$C_YELLOW" "看完上面的结果后，按回车返回菜单" "$C_NC" >&2
+    IFS= read -r _ || return 1
+    return 0
 }
 
 # realm 配置里 remote 的写法：IPv6 地址要加方括号，不然会跟端口的冒号混淆
@@ -409,6 +512,28 @@ install_deps() {
     say_ok "小工具安装完成"
 }
 
+# 从一段文字里取出第一个 x.y.z。取不到返回 1。
+parse_version_triplet() {
+    local s="${1:-}"
+    if [[ "$s" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+        printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        return 0
+    fi
+    return 1
+}
+
+# $1 的版本是否不低于 $2。两段文字里各取一个 x.y.z，按数字比较，不看前后缀。
+realm_version_ge() {
+    local a b a1 a2 a3 b1 b2 b3
+    a="$(parse_version_triplet "${1:-}")" || return 1
+    b="$(parse_version_triplet "${2:-}")" || return 1
+    read -r a1 a2 a3 <<< "$a"
+    read -r b1 b2 b3 <<< "$b"
+    if [ "$a1" -ne "$b1" ]; then [ "$a1" -gt "$b1" ]; return; fi
+    if [ "$a2" -ne "$b2" ]; then [ "$a2" -gt "$b2" ]; return; fi
+    [ "$a3" -ge "$b3" ]
+}
+
 # ==================== 下载安装 realm ====================
 detect_arch() {
     # realm 官方提供的是 musl 静态编译版：不依赖系统运行库，
@@ -512,8 +637,10 @@ install_realm_bin() {
         local _cur_ver="" _want_ver="${ver#v}"
         _cur_ver="$("$BIN_PATH" --version 2>/dev/null | head -n 1 || true)"
         [ -z "$_cur_ver" ] && _cur_ver="$("$BIN_PATH" --help 2>/dev/null | head -n 1 || true)"
-        if [ -n "$_cur_ver" ] && [[ "$_cur_ver" == *"$_want_ver"* ]]; then
-            say_ok "已是最新版本 ${ver}，无需更新"
+        # 用 x.y.z 数字比较。以前用「当前版本字符串是否包含目标版本」，
+        # 2.9.10 会把 2.9.1 包进去，误判成已是最新，菜单 1 就不再提示更新。
+        if [ -n "$_cur_ver" ] && realm_version_ge "$_cur_ver" "$_want_ver"; then
+            say_ok "当前版本不低于 ${ver}，无需更新"
             return 0
         fi
         if [ -n "$_cur_ver" ]; then
@@ -521,7 +648,7 @@ install_realm_bin() {
         else
             say_info "最新版本：${ver}（当前版本无法识别）"
         fi
-        if ! ask_yes "是否更新到 ${ver}（覆盖现有版本）" "n"; then
+        if ! ask_yes "要更新到 ${ver} 吗（会覆盖现在装的版本）" "n"; then
             say_info "保留现有版本，跳过下载"
             return 0
         fi
@@ -538,7 +665,7 @@ install_realm_bin() {
     fi
     if [ -z "$want_sha" ]; then
         say_warn "拿不到版本 $ver 的官方 SHA256，本次安装无法校验下载包是否被篡改"
-        if ! ask_yes "是否继续安装（不校验，有风险）" "n"; then
+        if ! ask_yes "校验不了安装包，仍要继续安装吗" "n"; then
             say_info "已取消安装"
             return 1
         fi
@@ -892,7 +1019,7 @@ open_firewall() {
             local _svrc=0
             save_firewall 1 || _svrc=$?
             if [ "$_svrc" -ne 0 ]; then
-                say_warn "iptables 规则已放行但存盘失败（save_firewall 返回 $_svrc），重启后 $port 的放行可能失效"
+                say_warn "iptables 规则已放行但存盘失败（save_firewall 返回 ${_svrc}），重启后 $port 的放行可能失效"
                 failed=1
             fi
         fi
@@ -1248,7 +1375,7 @@ hop_item_conflict() {
     # 跳跃端口里不能包含本规则自己的中转端口，否则 UDP 会被导回自己
     if is_port "$own" && is_port "$s" && is_port "$e" && [ "$s" -le "$own" ] && [ "$own" -le "$e" ]; then
         if [ "$s" = "$e" ]; then disp="$s"; else disp="$s-$e"; fi
-        say_err "跳跃端口 $disp 里包含本规则自己的中转端口 $own，换个端口吧"
+        say_err "跳跃端口 $disp 里包含本规则自己的中转端口 ${own}，换个端口吧"
         return 0
     fi
     if [ "$s" = "$e" ]; then disp="$s"; else disp="$s-$e"; fi
@@ -1454,8 +1581,8 @@ set_hop() {
     if ! write_hop_script || ! run_hop_script; then
         local err_tail=""
         [ -s "$CURL_LOG" ] && err_tail="$(tail -n 3 "$CURL_LOG")"
-        # 回滚目标按 spec 区分：非空恢复 $backup；为空则回滚到“已去掉该端口
-        # 所有行”的新文件，即 $tmp 内容（失败时不要删 $tmp，把它移回）
+        # 回滚目标按 spec 区分：非空恢复 ${backup}；为空则回滚到“已去掉该端口
+        # 所有行”的新文件，即 ${tmp} 内容（失败时不要删 ${tmp}，把它移回）
         if [ -n "$_hop_spec" ]; then
             if [ "$had_hop_file" -eq 1 ]; then
                 cp -p "$backup" "$HOP_FILE" 2>/dev/null || true
@@ -1583,7 +1710,7 @@ change_rules() {
     tmp="$(mktemp "$CONF_DIR/.rules.tmp.XXXXXX")" || { rm -f "$backup"; return 1; }
     if ! awk -F'|' -v p="$port" '$1 != p' "$RULES_FILE" > "$tmp"; then
         rm -f "$tmp" "$backup"
-        say_err "写入规则文件失败（$RULES_FILE），请检查磁盘与文件权限"
+        say_err "写入规则文件失败（${RULES_FILE}），请检查磁盘与文件权限"
         return 1
     fi
     if [ "$action" = "add" ]; then
@@ -1621,7 +1748,7 @@ change_rules() {
     fi
     say_warn "应用新规则失败，正在恢复原规则"
     if ! cp -p "$backup" "$RULES_FILE"; then
-        say_err "恢复原规则文件失败：$RULES_FILE（备份保存在 $backup）"
+        say_err "恢复原规则文件失败：${RULES_FILE}（备份保存在 ${backup}）"
         return 1
     fi
     rm -f "$backup"
@@ -1657,39 +1784,36 @@ add_rule() {
     local hop_range="${HOP_RANGE:-}"
     if [ -z "$lport$raddr$rport" ]; then
         # ---------------- 交互式向导 ----------------
-        if [ ! -t 0 ]; then
+        # ZHUANFA_ASSUME_TTY=1 只给测试用：管道里也能把向导跑完。真人使用必须是终端。
+        if [ ! -t 0 ] && [ "${ZHUANFA_ASSUME_TTY:-}" != "1" ]; then
             say_err "当前不是交互终端，进不了填表向导。请把三个参数一次传进来："
             say_err '  LISTEN_PORT=10000 TARGET_ADDR=1.2.3.4 TARGET_PORT=443 NOTE="备注" bash install.sh add'
             return 1
         fi
         echo ""
         say_info "========== 添加转发规则 =========="
-        say_info "先看懂这张图，后面要填的东西都在图里："
-        echo ""
-        echo "   你的手机/电脑  ──→  这台中转机:【中转端口】  ──→  落地机IP:【节点端口】"
-        echo ""
-        say_info " 落地机   = 你的节点真正所在的那台服务器"
-        say_info " 节点端口 = 节点本来的端口（落地机上的）"
-        say_info " 中转端口 = 在这台中转机上开的端口，客户端以后连的就是它"
+        echo "  你的设备 → 这台中转机的「中转端口」 → 落地机的「节点端口」"
+        echo "  黄色的是要你输入的那一行。填错会让你重填，不会直接把整件事取消。"
+        echo "  随时输入 q 放弃添加。"
         # 第 1 步：落地机地址
         while true; do
             echo ""
-            say_info "【第 1 步】落地机地址：你的节点在哪台服务器上？"
-            say_info " 就是你原来节点链接里 @ 后面、冒号前面的那段。"
-            say_info " 比如节点链接是 hy2://密码@1.2.3.4:443 ，这里就填 1.2.3.4"
-            ask "请输入落地机 IP 或域名" "" raddr || return 1
+            say_info "第 1 步 · 落地机地址（节点在哪台机器上）"
+            say_info "  链接里 @ 和端口之间的那段。例：hy2://密码@1.2.3.4:443 就填 1.2.3.4"
+            ask "落地机 IP 或域名" "" raddr || return 1
+            if is_quit "$raddr"; then say_info "已取消"; return 1; fi
+            raddr="${raddr//。/.}"; raddr="${raddr//．/.}"
             raddr="$(normalize_target_addr "$raddr")"
             is_target_addr "$raddr" && break
-            say_err "地址格式不对（不要带端口），IP 或域名都行，比如 1.2.3.4"
+            say_err "地址格式不对（不要带端口）。例如 1.2.3.4 或 hk.example.com"
         done
         # 第 2 步：节点端口（落地机上的端口）
         while true; do
             echo ""
-            say_info "【第 2 步】节点端口：节点在落地机上用的是哪个端口？"
-            say_info " 就是原来节点链接里 IP 后面冒号后的数字。"
-            say_info " 比如 hy2://密码@1.2.3.4:443 ，这里就填 443"
-            say_info " 落地机开了端口跳跃的，填它真正的端口：在落地机上运行 ss -ulnp | grep -i hy 看"
-            ask "请输入节点端口 (1-65535)" "" rport || return 1
+            say_info "第 2 步 · 节点端口（落地机上节点本来的端口）"
+            say_info "  上面例子里冒号后面的数字，443 就填 443。落地机开了跳跃的，填它真正在听的端口。"
+            ask "节点端口，1 到 65535" "" rport || return 1
+            if is_quit "$rport"; then say_info "已取消"; return 1; fi
             rport="$(printf '%s' "$rport" | tr -d '[:space:]')"
             is_port "$rport" && break
             say_err "端口不合法，请输入 1~65535 的数字（不要带前导 0）"
@@ -1697,10 +1821,10 @@ add_rule() {
         # 第 3 步：中转端口（本机监听端口）
         while true; do
             echo ""
-            say_info "【第 3 步】中转端口：在这台中转机上开哪个端口？"
-            say_info " 以后客户端里的端口就改成这个。"
-            say_info " 不知道填啥？直接回车，就用跟节点端口一样的数字（${rport}），最不容易搞混。"
-            ask "请输入中转端口 (1-65535)" "$rport" lport || return 1
+            say_info "第 3 步 · 中转端口（以后客户端连这台机器用的端口）"
+            say_info "  不知道填什么就直接回车，用和节点端口一样的 ${rport}。"
+            ask "中转端口，1 到 65535" "$rport" lport || return 1
+            if is_quit "$lport"; then say_info "已取消"; return 1; fi
             lport="$(printf '%s' "$lport" | tr -d '[:space:]')"
             if ! is_port "$lport"; then
                 say_err "端口不合法，请输入 1~65535 的数字（不要带前导 0）"
@@ -1712,33 +1836,47 @@ add_rule() {
             fi
             port_in_other_hop "$lport" && continue
             if rule_exists "$lport"; then
-                say_warn "端口 $lport 已经有一条规则了"
-                ask_yes "是否覆盖旧规则" "n" || { say_info "已取消"; return 1; }
-                break
+                say_warn "中转端口 $lport 已经有一条规则"
+                if ask_yes "要覆盖这条旧规则吗" "n"; then
+                    break
+                fi
+                say_info "不覆盖。换一个中转端口，或输入 q 放弃添加。"
+                continue
             fi
             local holder
             holder="$(port_holder "$lport")"
             if [ -n "$holder" ]; then
                 say_warn "端口 $lport 已经被其他程序占用了："
                 printf '  %s\n' "$(printf '%s' "$holder" | head -c 200)"
-                ask_yes "仍要继续吗（可能转发不起来）" "n" || { say_info "已取消"; return 1; }
+                if ! ask_yes "端口被占着，仍要用 ${lport} 吗" "n"; then
+                    say_info "那换一个中转端口，或输入 q 放弃添加。"
+                    continue
+                fi
             fi
             break
         done
-        # 第 4 步：端口跳跃（可选）
+        # 第 4 步：端口跳跃（可选）。回车代表什么必须跟默认值一致，不能写「回车跳过」却默认「是」。
         echo ""
-        say_info "【第 4 步】端口跳跃（可选）：只有目标是 Hysteria2 节点、并且你想用「端口跳跃」才需要开。"
-        say_info " 开了之后，客户端连本机这些端口（比如 ${HOP_DEFAULT_RANGE}）都能用。"
-        say_info " 不知道是啥？直接回车跳过就行，不影响正常转发。"
-        local old_hop hop_busy
+        say_info "第 4 步 · 端口跳跃（只有 Hysteria2 需要，普通转发选否）"
+        local old_hop hop_busy hop_q hop_default
         old_hop="$(get_hop "$lport")"
-        if ask_yes "要开启端口跳跃吗" "$([ -n "$old_hop" ] && echo y || echo n)"; then
+        if [ -n "$old_hop" ]; then
+            hop_default="y"
+            hop_q="这条规则已经开着端口跳跃（UDP ${old_hop}）。要继续开着吗（选「否」会关掉）"
+            say_info "  选「是」可以改端口。直接回车 = 继续开着。"
+        else
+            hop_default="n"
+            hop_q="要开启端口跳跃吗"
+            say_info "  开了之后，客户端连本机一段 UDP 端口（默认 ${HOP_DEFAULT_RANGE}）都会进这条规则。"
+            say_info "  普通转发直接回车就行（等于选否）。"
+        fi
+        if ask_yes "$hop_q" "$hop_default"; then
             while true; do
-                say_info " 填一段端口（如 20000-50000），或填几个单个端口，用空格或逗号隔开（如 21933 47893 32718 38244），混着写也行（如 21933,47893,20000-20010）。"
-                say_info " 不懂就直接回车用默认的。"
-                ask "请输入跳跃端口" "${old_hop:-$HOP_DEFAULT_RANGE}" hop_range || return 1
+                say_info "  一段：20000-50000    几个端口：21933 47893    混写：21933,47893,20000-20010"
+                ask "跳跃端口" "${old_hop:-$HOP_DEFAULT_RANGE}" hop_range || return 1
+                if is_quit "$hop_range"; then say_info "已取消"; return 1; fi
                 if ! parse_hop_spec "$hop_range" hop_range; then
-                    say_err "格式不对：一段端口写成 20000-50000，单个端口直接写数字，多个用空格或逗号隔开（21933 47893 32718 38244）"
+                    say_err "格式不对。一段写成 20000-50000，单个端口写数字，多个用空格或逗号隔开。"
                     continue
                 fi
                 hop_conflict "$lport" "$hop_range" && continue
@@ -1746,7 +1884,11 @@ add_rule() {
                 if [ -n "$hop_busy" ]; then
                     say_warn "这些端口里已经有别的程序在用 UDP，开了跳跃它们就收不到 UDP 了："
                     printf '%s\n' "$hop_busy" | head -n 5
-                    ask_yes "仍要用这些端口吗（选 n 重新填）" "n" || continue
+                    if ask_yes "仍要占用这些端口吗" "n"; then
+                        break
+                    fi
+                    say_info "那重新填一组跳跃端口。"
+                    continue
                 fi
                 break
             done
@@ -1756,34 +1898,39 @@ add_rule() {
         # 第 5 步：备注（可选）
         while true; do
             echo ""
-            say_info "【第 5 步】备注（可选）：给这条规则起个名，比如\"香港落地机\"，直接回车跳过"
-            ask "请输入备注" "" note || return 1
+            say_info "第 5 步 · 备注（可空，只是给你自己看的名字）"
+            ask "备注，例如「香港落地机」。直接回车跳过" "" note || return 1
             if [[ "$note" == *'|'* || "$note" == *$'\n'* || "$note" == *$'\r'* ]]; then
                 say_err "备注不能包含竖线（|）或换行，请重新输入"
                 continue
             fi
             break
         done
-        # 最后跟你确认一遍，免得手滑填错
+        # 先探测再问一次。Hysteria2 的 TCP 本来就不通，不要确认完再追加一个吓人的二次确认。
         echo ""
         say_info "---------- 请确认 ----------"
-        echo "   你的手机/电脑  ──→  这台中转机:${lport}  ──→  $(fmt_remote "$raddr" "$rport")"
-        echo ""
-        echo " 中转端口（这台机器）： $lport"
-        echo " 落地机地址：           $raddr"
-        echo " 节点端口（落地机）：   $rport"
-        [ -n "$note" ] && echo " 备注：                 $note"
-        [ -n "$hop_range" ] && echo " 端口跳跃：             这台机器的 UDP $hop_range 都会转到中转端口 $lport"
-        echo " （TCP 和 UDP 都会转）"
-        ask_yes "确认添加这条规则" "y" || { say_info "已取消"; return 1; }
-        # 目标连通性顺手测一下：连不上就提醒，但不强制拦你（UDP 节点 TCP 本来就不通）
-        if ! probe_tcp_target "$raddr" "$rport"; then
-            say_warn "现在用 TCP 连 $(fmt_remote "$raddr" "$rport") 没连上：可能是地址/端口填错了，也可能是对方暂时没开机"
-            say_info " 注意：Hysteria2、TUIC 这类节点只用 UDP，TCP 本来就连不上，这种情况直接回车继续就行"
-            ask_yes "仍要添加吗（直接回车 = 添加）" "y" || { say_info "已取消"; return 1; }
+        echo "  你的设备 → 这台中转机:${lport} → $(fmt_remote "$raddr" "$rport")（TCP 和 UDP 都转）"
+        echo "  中转端口（这台机器）： $lport"
+        echo "  落地机地址：           $raddr"
+        echo "  节点端口（落地机）：   $rport"
+        if [ -n "$note" ]; then
+            echo "  备注：                 $note"
         else
-            say_ok "目标 $(fmt_remote "$raddr" "$rport") 现在能连通"
+            echo "  备注：                 （无）"
         fi
+        if [ -n "$hop_range" ]; then
+            echo "  端口跳跃：             本机 UDP $hop_range → 中转端口 $lport"
+        else
+            echo "  端口跳跃：             不开"
+        fi
+        echo ""
+        if ! probe_tcp_target "$raddr" "$rport"; then
+            say_warn "用 TCP 连 $(fmt_remote "$raddr" "$rport") 没连上"
+            say_info "  地址或端口填错会这样。Hysteria2、TUIC 只用 UDP，TCP 连不上是正常的，回车仍会添加。"
+        else
+            say_ok "目标 $(fmt_remote "$raddr" "$rport") 现在 TCP 能连通"
+        fi
+        ask_yes "确认添加这条规则吗" "y" || { say_info "已取消，什么都没改"; return 1; }
     else
         # ---------------- 非交互：参数走环境变量 ----------------
         lport="$(printf '%s' "$lport" | tr -d '[:space:]')"
@@ -1866,29 +2013,43 @@ del_rule() {
     # 两种用法：交互（按序号删）/ 非交互（LISTEN_PORT=端口 bash install.sh del）
     local lport="${LISTEN_PORT:-}"
     if [ -z "$lport" ]; then
-        if [ ! -t 0 ]; then
+        if [ ! -t 0 ] && [ "${ZHUANFA_ASSUME_TTY:-}" != "1" ]; then
             say_err "当前不是交互终端，请用环境变量指定要删除的监听端口："
             say_err "  LISTEN_PORT=10000 bash install.sh del"
             return 1
         fi
         list_rules || return 1
         echo ""
-        local choice=""
-        ask "请输入要删除的规则序号（按上面 [数字] 填）" "" choice || return 1
-        choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [[ "$choice" =~ ^[1-9][0-9]{0,4}$ ]] || { say_err "请输入正整数序号"; return 1; }
-        # 与 list_rules 共用同一校验逻辑，保证序号与规则严格一致
-        local idx=0 _p _a _rp _n
-        while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
-            is_valid_rule_fields "${_p:-}" "${_a:-}" "${_rp:-}" || continue
-            idx=$((idx + 1))
-            if [ "$idx" -eq "$choice" ]; then
-                lport="$_p"
+        local choice="" idx _p _a _rp _n
+        while true; do
+            ask "要删除哪一条？填上面的 [数字]，输入 q 返回" "" choice || return 1
+            choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
+            if is_quit "$choice"; then say_info "已取消"; return 1; fi
+            # 先按文字挡掉超大数字，避免 [ "$idx" -eq "$choice" ] 打出 integer expression expected
+            if ! [[ "$choice" =~ ^[1-9][0-9]{0,4}$ ]]; then
+                say_err "请输入正整数序号"
+                continue
+            fi
+            # 与 list_rules 共用同一校验逻辑，保证序号与规则严格一致
+            lport=""
+            idx=0
+            while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
+                is_valid_rule_fields "${_p:-}" "${_a:-}" "${_rp:-}" || continue
+                idx=$((idx + 1))
+                if [ "$idx" -eq "$choice" ]; then
+                    lport="$_p"
+                    break
+                fi
+            done < "$RULES_FILE"
+            if [ -z "$lport" ]; then
+                say_err "没有序号 ${choice}，上面最大是 ${idx}"
+                continue
+            fi
+            if ask_yes "确认删除第 ${choice} 条（中转端口 ${lport}）吗" "n"; then
                 break
             fi
-        done < "$RULES_FILE"
-        [ -z "$lport" ] && { say_err "没有这个序号"; return 1; }
-        ask_yes "确认删除本机端口 $lport 的规则" "n" || { say_info "已取消"; return 1; }
+            say_info "未删除。重新输入序号，或输入 q 返回菜单。"
+        done
     else
         lport="$(printf '%s' "$lport" | tr -d '[:space:]')"
         is_port "$lport" || { say_err "LISTEN_PORT 不合法：$lport"; return 1; }
@@ -1999,7 +2160,7 @@ restore_install_state() {
         if cp -p "$_rb_conf" "$CONF_FILE" 2>/dev/null; then
             rm -f "$_rb_conf"
         else
-            say_err "恢复配置文件失败：$CONF_FILE（备份保存在 $_rb_conf）"
+            say_err "恢复配置文件失败：${CONF_FILE}（备份保存在 ${_rb_conf}）"
             _rc=1
         fi
         unregister_cleanup "$_rb_conf"
@@ -2009,7 +2170,7 @@ restore_install_state() {
             rm -f "$_rb_svc"
             [ "$INIT_SYSTEM" = "systemd" ] && systemctl daemon-reload >/dev/null 2>&1 || true
         else
-            say_err "恢复服务文件失败：$_svc_file（备份保存在 $_rb_svc）"
+            say_err "恢复服务文件失败：${_svc_file}（备份保存在 ${_rb_svc}）"
             _rc=1
         fi
         unregister_cleanup "$_rb_svc"
@@ -2018,7 +2179,7 @@ restore_install_state() {
         if cp -p "$_rb_rules" "$RULES_FILE" 2>/dev/null; then
             rm -f "$_rb_rules"
         else
-            say_err "恢复规则文件失败：$RULES_FILE（备份保存在 $_rb_rules）"
+            say_err "恢复规则文件失败：${RULES_FILE}（备份保存在 ${_rb_rules}）"
             _rc=1
         fi
         unregister_cleanup "$_rb_rules"
@@ -2139,7 +2300,7 @@ do_uninstall() {
     fi
     # 非交互卸载时传 UNINSTALL_CONFIRM=yes 跳过确认；默认必须手动确认，防手滑
     if [ "${UNINSTALL_CONFIRM:-}" != "yes" ]; then
-        ask_yes "确认卸载吗" "n" || { say_info "已取消"; return 1; }
+        ask_yes "确认卸载吗（realm、服务和全部规则都会删掉）" "n" || { say_info "已取消"; return 1; }
     fi
     # 收集规则清单和防火墙登记表里的全部端口（去重），避免遗漏孤儿规则
     local ports="" p had_hop=0 ports_file=""
@@ -2197,13 +2358,13 @@ do_uninstall() {
         local kept_dir
         kept_dir="$(dirname "$CONF_DIR")/realm.uninstalled-$(date +%Y%m%d-%H%M%S)-$$"
         say_err "卸载未完成：防火墙/跳跃规则没有回收干净，配置目录没有删除"
-        [ -n "$fw_failed" ] && say_err "未回收的端口：$fw_failed（登记见 firewall.list）"
+        [ -n "$fw_failed" ] && say_err "未回收的端口：${fw_failed}（登记见 firewall.list）"
         [ "$hop_failed" -ne 0 ] && say_err "端口跳跃未清理干净，请手动跑：sh $HOP_SCRIPT"
         say_err "手动清理防火墙示例：ufw delete allow 端口/tcp；firewall-cmd --permanent --remove-port=端口/tcp 后 firewall-cmd --reload；iptables -D INPUT -p tcp --dport 端口 -m comment --comment \"zhuanfa-端口\" -j ACCEPT（无备注的旧规则去掉 -m comment 一段）"
         if mv -f "$CONF_DIR" "$kept_dir"; then
-            say_err "配置目录已保留在 $kept_dir，手动清理完再删除该目录"
+            say_err "配置目录已保留在 ${kept_dir}，手动清理完再删除该目录"
         else
-            say_err "保留配置目录失败，仍在 $CONF_DIR，请手动处理"
+            say_err "保留配置目录失败，仍在 ${CONF_DIR}，请手动处理"
         fi
         return 1
     fi
@@ -2280,18 +2441,20 @@ show_menu() {
         echo " 0. 退出"
         echo "======================================"
         local c=""
-        read -rp "请选择 [0-7]: " c || { say_info "输入已结束，退出菜单"; return 0; }
+        printf '%b%s%b' "$C_YELLOW" "请选择 [0-7]（输入数字后回车）: " "$C_NC" >&2
+        IFS= read -r c || { say_info "输入已结束，退出菜单"; return 0; }
+        c="$(normalize_typed "$c")"
         c="$(printf '%s' "$c" | tr -d '[:space:]')"
         case "$c" in
-            1) do_install ;;
-            2) add_rule ;;
-            3) list_rules || true; read -rp "按回车返回…" _ || return 0 ;;
-            4) del_rule ;;
-            5) do_restart ;;
-            6) show_status; read -rp "按回车返回…" _ || return 0 ;;
-            7) if do_uninstall; then return 0; fi ;;
+            1) do_install; pause_return || return 0 ;;
+            2) add_rule; pause_return || return 0 ;;
+            3) list_rules || true; pause_return || return 0 ;;
+            4) del_rule; pause_return || return 0 ;;
+            5) do_restart; pause_return || return 0 ;;
+            6) show_status; pause_return || return 0 ;;
+            7) if do_uninstall; then return 0; fi; pause_return || return 0 ;;
             0) say_info "再见"; exit 0 ;;
-            *) say_err "请输入 0~7 的数字" ;;
+            *) say_err "请输入 0 到 7 的数字。例如添加规则输入 2。" ;;
         esac
     done
 }

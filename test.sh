@@ -91,6 +91,70 @@ done
 if ask_yes 'confirm' y </dev/null; then fail 'EOF was treated as yes'; fi
 printf 'yes\n' | ask_yes 'confirm' n || fail '"yes" was not accepted by ask_yes'
 printf 'NO\n' | ask_yes 'confirm' y && fail '"NO" was accepted by ask_yes'
+# 交互回答：中文是/否、空格、全角数字、空行默认、乱输入不能当成同意
+printf '是\n' | ask_yes 'confirm' n || fail 'Chinese 是 was not accepted by ask_yes'
+printf '否\n' | ask_yes 'confirm' y && fail 'Chinese 否 was accepted by ask_yes'
+printf '是。\n' | ask_yes 'confirm' n || fail '是。 was not accepted by ask_yes'
+printf '  y  \n' | ask_yes 'confirm' n || fail 'padded y was not accepted by ask_yes'
+printf '\n' | ask_yes 'confirm' y || fail 'empty line did not use default yes'
+printf '\n' | ask_yes 'confirm' n && fail 'empty line with default n was treated as yes'
+printf 'maybe\n' | ask_yes 'confirm' y && fail 'garbage was treated as yes'
+# 用重定向而不是管道：管道会把 ask 放进子 shell，写回去的变量会丢。
+f40_check_ask() {
+    local f40_got=""
+    ask '端口' '443' f40_got <<'EOF' || fail 'ask rejected empty line'
+
+EOF
+    [ "$f40_got" = "443" ] || fail "ask did not apply default: [$f40_got]"
+    ask '端口' '' f40_got <<'EOF' || fail 'ask rejected fullwidth digits'
+  ４４３  
+EOF
+    [ "$f40_got" = "443" ] || fail "ask did not normalize fullwidth digits: [$f40_got]"
+}
+f40_check_ask || fail 'f40_check_ask returned non-zero'
+realm_version_ge "Realm 2.9.10 (test)" "2.9.1" || fail '2.9.10 should be >= 2.9.1'
+if realm_version_ge "Realm 2.9.1" "2.9.10"; then fail '2.9.1 should not be >= 2.9.10'; fi
+realm_version_ge "Realm 2.9.6 (test)" "v2.9.6" || fail 'equal versions should pass realm_version_ge'
+if realm_version_ge "not-a-version" "2.9.6"; then fail 'unparsable version treated as newer'; fi
+# 向导：TCP 连不上只警告一次，用「是」确认就会添加；不再追加「仍要添加吗」
+_f40_probe="$(declare -f probe_tcp_target)"
+probe_tcp_target() { return 1; }
+f40_out="$(ZHUANFA_ASSUME_TTY=1 add_rule 2>&1 <<'EOF'
+1.2.3.4
+443
+10001
+是
+否
+
+是
+EOF
+)" || fail 'F40 add wizard failed'
+case "$f40_out" in *"确认添加这条规则吗"*) ;; *) fail "F40 missing confirm prompt: $f40_out" ;; esac
+case "$f40_out" in *"仍要添加"*) fail 'F40 still asks a second confirm after TCP probe' ;; esac
+case "$f40_out" in *"Hysteria2"*) ;; *) fail "F40 TCP failure warning missing: $f40_out" ;; esac
+expect_rule '10001|1.2.3.4|443|'
+LISTEN_PORT=10001 del_rule >/dev/null || fail 'F40 cleanup del failed'
+unset LISTEN_PORT
+# 覆盖旧规则选「否」只是换端口，不能把前面填的地址全部丢掉
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10001|1.2.3.4|443|old\n' > "$RULES_FILE"
+f40_out="$(ZHUANFA_ASSUME_TTY=1 add_rule 2>&1 <<'EOF'
+8.8.8.8
+8443
+10001
+否
+20002
+否
+
+是
+EOF
+)" || true
+case "$f40_out" in *"不覆盖"*) ;; *) fail "F40 overwrite no did not offer another port: $f40_out" ;; esac
+case "$f40_out" in *"第 4 步"*) ;; *) fail "F40 overwrite no aborted the wizard: $f40_out" ;; esac
+case "$f40_out" in *"已取消，什么都没改"*) fail 'F40 overwrite no cancelled the whole add' ;; esac
+expect_rule '10001|1.2.3.4|443|old'
+rm -f "$RULES_FILE" "$CONF_FILE" "$HOP_FILE" "$HOP_SCRIPT"
+eval "$_f40_probe"
+unset _f40_probe f40_out f40_got
 
 # ---------- 2. 首次添加失败回滚到空规则（应调用 service_stop 而非 service_restart） ----------
 restart_ok=0
@@ -570,25 +634,20 @@ PATH="$tmp/emptybin" /bin/sh "$HOP_SCRIPT" 2>"$tmp/f26.err"
 [ "$?" -eq 0 ] || fail 'F26 hop.sh exited non-zero without iptables'
 grep -q 'iptables' "$tmp/f26.err" || fail 'F26 hop.sh gave no iptables message on stderr'
 
-# F25: 超大序号（pty 下交互删除）无 integer 噪音且规则未动
-cat > "$tmp/f25_child.sh" <<'CHILD_EOF'
-#!/bin/bash
-cd "$F25_DIR" || exit 1
-source ./install.sh
-CONF_DIR="$F25_TMP/realm"
-CONF_FILE="$CONF_DIR/config.json"
-RULES_FILE="$CONF_DIR/rules.list"
-FIREWALL_FILE="$CONF_DIR/firewall.list"
-HOP_FILE="$CONF_DIR/hop.list"
-HOP_SCRIPT="$CONF_DIR/hop.sh"
-BIN_PATH="$F25_TMP/realm-bin"
-del_rule
-echo "DEL_RC=$?"
-CHILD_EOF
-chmod +x "$tmp/f25_child.sh"
-printf '99999999999999999999\n' | script -qec "F25_TMP='$tmp' F25_DIR='$PWD' bash '$tmp/f25_child.sh'" /dev/null > "$tmp/f25.out" 2>&1 || true
-if grep -q 'integer expression expected' "$tmp/f25.out"; then fail 'F25 huge serial printed integer expression noise'; fi
-grep -q '请输入正整数序号' "$tmp/f25.out" || fail 'F25 huge serial not rejected with proper message'
+# F25: 超大序号无 integer 噪音且规则未动。用假定终端而不是 script：
+# macOS 的 script 会先往终端塞一个 Ctrl-D，第一下 read 会被当成输入结束。
+f25_listen_saved="$LISTEN_PORT"
+unset LISTEN_PORT
+f25_out="$(ZHUANFA_ASSUME_TTY=1 del_rule 2>&1 <<'EOF'
+99999999999999999999
+q
+EOF
+)" || true
+LISTEN_PORT="$f25_listen_saved"
+unset f25_listen_saved
+case "$f25_out" in *"integer expression expected"*) fail 'F25 huge serial printed integer expression noise' ;; esac
+case "$f25_out" in *"请输入正整数序号"*) ;; *) fail "F25 huge serial not rejected with proper message: $f25_out" ;; esac
+unset f25_out
 expect_rule '10000|1.2.3.4|443|first'
 
 # F28: 删 hop.sh 留 hop.list，跑 do_install（mock）断言 hop.sh 被重建
@@ -1008,7 +1067,7 @@ case "$f16_out" in *"复核未见"*) fail "F16 re-check warned even though ALLOW
 [ "$f16_rc" -eq 0 ] || fail "F16 open_firewall failed after ALLOW took effect (rc=$f16_rc)"
 
 # F17: open 时 -I 带 --comment "zhuanfa-<port>"；旧无备注规则 close 时先试带备注、再按规格删并警告
-# （iptables mock 用独立变量 f17_log 记日志：close_firewall 的 local tmp 会遮住全局 $tmp）
+# （iptables mock 用独立变量 f17_log 记日志：close_firewall 的 local tmp 会遮住全局 ${tmp}）
 f17_log="$tmp/f17.log"
 ufw() { return 1; }
 firewall-cmd() { return 1; }
@@ -1151,4 +1210,4 @@ HOP_RANGE=
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint
 # behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1)\n' 
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40)\n' 

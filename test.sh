@@ -1115,18 +1115,7 @@ LISTEN_PORT=10006
 del_rule >/dev/null || fail 'P1 delete single rule'
 HOP_RANGE=
 
-# F38: README 区分下载失败与内容不正确，注明 ss 需 root，补非交互用法、卸载、菜单 1 更新、
-# 混写安全组示例、Clash port 是中转端口、不跳跃也要放行 443/UDP；P1：ports 是带引号字符串
-grep -q '下载失败' README.md || fail 'F38 README missing download-failure message'
-grep -q '下载内容不正确' README.md || fail 'F38 README missing bad-content message'
-grep -q '非 root' README.md || fail 'F38 README missing root note for ss -p'
-grep -q 'LISTEN_PORT=10000' README.md || fail 'F38 README missing non-interactive usage'
-grep -q 'UNINSTALL_CONFIRM=yes' README.md || fail 'F38 README missing uninstall usage'
-grep -q 'bash install.sh install' README.md || fail 'F38 README missing install/update usage'
-grep -q "ports: '21933,47893,32718,38244'" README.md || fail 'F38/P1 README ports not quoted string'
-case "$(cat README.md)" in *'ports: ['*) fail 'F38/P1 README still has list-form ports' ;; esac
-grep -q '443/UDP' README.md || fail 'F38 README missing 443/UDP note'
-grep -q '中转端口' README.md || fail 'F38 README missing relay-port note'
-grep -q '字符串' README.md || fail 'F38/P1 README missing ports-is-string note'
-
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 F38 P1)\n' 
+# F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
+# sections from README.md, so these content checks no longer apply. The P1 hint
+# behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1)\n' 

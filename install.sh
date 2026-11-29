@@ -34,7 +34,7 @@ CONF_DIR="/etc/realm"                   # 放配置的目录
 CONF_FILE="$CONF_DIR/config.json"       # realm 主配置文件（脚本自动生成，不用手改）
 RULES_FILE="$CONF_DIR/rules.list"       # 规则清单：纯文本，一行一条，格式见文件头注释
 FIREWALL_FILE="$CONF_DIR/firewall.list" # 只记录本脚本实际添加的防火墙规则
-HOP_FILE="$CONF_DIR/hop.list"           # 端口跳跃清单：一行一条，格式：监听端口|起始端口|结束端口
+HOP_FILE="$CONF_DIR/hop.list"           # 端口跳跃清单：一行一个条目，格式：监听端口|起始端口|结束端口；单个端口存成 起始=结束；一个监听端口可有多行
 HOP_SCRIPT="$CONF_DIR/hop.sh"           # 根据 hop.list 生成的 iptables 脚本，realm 每次启动前都会先跑它
 HOP_DEFAULT_RANGE="20000-50000"         # 端口跳跃默认端口段
 SHORTCUT="/usr/local/bin/zhuanfa"       # 快捷命令：装好后终端输入 zhuanfa 直达菜单
@@ -749,39 +749,142 @@ get_public_ip() {
 
 # ==================== 端口跳跃（给 Hysteria2 节点用） ====================
 # 原理：Hysteria2 的"端口跳跃"其实只有一个真实端口，是靠 iptables
-# 把一整段 UDP 端口都导到这个真实端口上。中转机也照这个思路：
-# realm 只监听一个端口，再用 iptables 把一段 UDP 端口全部导给它。
-# 客户端在这段端口里随便跳，最后都进同一条转发规则。
+# 把一串 UDP 端口都导到这个真实端口上。中转机也照这个思路：
+# realm 只监听一个端口，再用 iptables 把这些 UDP 端口全部导给它。
+# 客户端在这串端口里随便跳，最后都进同一条转发规则。
+# 跳跃端口可以是一段范围（20000-50000），也可以是单个端口
+# （21933 47893 32718 38244），还可以混着写（21933,47893,20000-20010）。
 
-# 端口段：20000-50000 或 20000:50000 都认，起始端口要小于结束端口
-# 用法：parse_port_range "输入" 起始变量名 结束变量名
-parse_port_range() {
-    local _pr_s _pr_e
-    [[ "${1:-}" =~ ^([0-9]{1,5})[-:]([0-9]{1,5})$ ]] || return 1
-    _pr_s=$((10#${BASH_REMATCH[1]}))
-    _pr_e=$((10#${BASH_REMATCH[2]}))
-    is_port "$_pr_s" && is_port "$_pr_e" && [ "$_pr_s" -lt "$_pr_e" ] || return 1
-    printf -v "$2" '%s' "$_pr_s"
-    printf -v "$3" '%s' "$_pr_e"
+# 跳跃端口规格：单个端口、一段范围、或二者混写，逗号/空格分隔。
+# 比如：21933 47893 32718 38244、21933,47893、20000-50000、21933,47893,20000-20010
+# 输出规范形式：按起始端口排序，单个端口只写数字，范围写 N-M，逗号分隔。
+# 用法：parse_hop_spec "输入" 输出变量名
+parse_hop_spec() {
+    local spec="${1:-}" _out_var="$2"
+    [ -n "$spec" ] || return 1
+    local -a starts=() ends=()
+    local norm tok s e i _rs _re
+    norm="$(printf '%s' "$spec" | tr ',' ' ')"
+    local -a toks
+    read -ra toks <<< "$norm"
+    [ "${#toks[@]}" -gt 0 ] || return 1
+    for tok in "${toks[@]}"; do
+        if [[ "$tok" =~ ^([0-9]{1,5})[-:]([0-9]{1,5})$ ]]; then
+            # 立刻存下来：后面调 is_port 会覆盖 BASH_REMATCH
+            _rs="${BASH_REMATCH[1]}"; _re="${BASH_REMATCH[2]}"
+            # 先按字符串校验（is_port 会拒前导 0、拒超范围），再转数字
+            is_port "$_rs" && is_port "$_re" || return 1
+            s=$((10#$_rs))
+            e=$((10#$_re))
+            [ "$s" -le "$e" ] || return 1
+        elif [[ "$tok" =~ ^[0-9]{1,5}$ ]]; then
+            is_port "$tok" || return 1
+            s=$((10#$tok))
+            e="$s"
+        else
+            return 1
+        fi
+        # 同一规格里不许重复或重叠
+        for i in "${!starts[@]}"; do
+            if [ "$s" -le "${ends[$i]}" ] && [ "${starts[$i]}" -le "$e" ]; then
+                return 1
+            fi
+        done
+        starts+=("$s")
+        ends+=("$e")
+    done
+    # 按起始端口排序（条目数很少，简单冒泡就够）
+    local -a order=()
+    local j tmp
+    for i in "${!starts[@]}"; do order+=("$i"); done
+    local n=${#order[@]}
+    for ((i=0; i<n; i++)); do
+        for ((j=i+1; j<n; j++)); do
+            if [ "${starts[${order[$j]}]}" -lt "${starts[${order[$i]}]}" ]; then
+                tmp="${order[$i]}"; order[$i]="${order[$j]}"; order[$j]="$tmp"
+            fi
+        done
+    done
+    local _canon="" idx
+    for idx in "${order[@]}"; do
+        s="${starts[$idx]}"; e="${ends[$idx]}"
+        if [ "$s" = "$e" ]; then
+            _canon="${_canon:+$_canon,}$s"
+        else
+            _canon="${_canon:+$_canon,}$s-$e"
+        fi
+    done
+    printf -v "$_out_var" '%s' "$_canon"
 }
 
-# 查某个监听端口开了哪段跳跃，输出 "起始-结束"，没开就什么都不输出
+# 把规范形式的跳跃规格展开成 "起始 结束" 列表，一行一项，供其他函数循环用。
+# 只认 "-" 连接的范围（parse_hop_spec 已把 ":" 归一化成 "-"）。
+# 用法：hop_spec_items "规范规格"
+hop_spec_items() {
+    local spec="${1:-}"
+    [ -n "$spec" ] || return 1
+    local IFS=','
+    local -a toks
+    read -ra toks <<< "$spec"
+    local tok s e
+    for tok in "${toks[@]}"; do
+        if [[ "$tok" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
+            s=$((10#${BASH_REMATCH[1]})); e=$((10#${BASH_REMATCH[2]}))
+        elif [[ "$tok" =~ ^[0-9]{1,5}$ ]]; then
+            s=$((10#$tok)); e="$s"
+        else
+            return 1
+        fi
+        printf '%s %s\n' "$s" "$e"
+    done
+}
+
+# 规格里有没有别的程序在用 UDP？有就逐行打出来（realm 自己的不算）
+hop_spec_udp_busy() {
+    local spec="${1:-}" s e
+    while read -r s e; do
+        hop_udp_busy "$s" "$e"
+    done < <(hop_spec_items "$spec")
+}
+
+# 查某个监听端口开了哪些跳跃端口，输出规范形式（如 21933,47893,32718,38244 或 20000-50000），没开就什么都不输出
 get_hop() {
     [ -f "$HOP_FILE" ] || return 0
-    awk -F'|' -v p="$1" '$1 == p && $2 != "" && $3 != "" { print $2 "-" $3; exit }' "$HOP_FILE"
+    local p="$1" _p s e out=""
+    while IFS='|' read -r _p s e || [ -n "${_p:-}" ]; do
+        [ "$_p" = "$p" ] || continue
+        is_port "$s" && is_port "$e" || continue
+        if [ "$s" = "$e" ]; then
+            out="${out:+$out,}$s"
+        else
+            out="${out:+$out,}$s-$e"
+        fi
+    done < "$HOP_FILE"
+    [ -n "$out" ] && printf '%s\n' "$out"
 }
 
-# 端口段会不会跟别的规则打架？会就报错说明原因并返回 0
-# $1=这条规则自己的监听端口（自己不算冲突），$2/$3=起止端口
+# 跳跃规格会不会跟别的规则打架？会就报错说明原因并返回 0
+# $1=这条规则自己的监听端口（自己不算冲突），$2=跳跃规格（规范形式）
 hop_conflict() {
-    local own="$1" s="$2" e="$3" p a b
+    local own="$1" spec="$2" s e
+    while read -r s e; do
+        hop_item_conflict "$own" "$s" "$e" && return 0
+    done < <(hop_spec_items "$spec")
+    return 1
+}
+
+# 单个端口/端口段会不会跟别的规则打架（hop_conflict 的内部实现）
+# $1=这条规则自己的监听端口，$2/$3=起止端口；冲突返回 0
+hop_item_conflict() {
+    local own="$1" s="$2" e="$3" p a b disp adisp
+    if [ "$s" = "$e" ]; then disp="$s"; else disp="$s-$e"; fi
     if [ -f "$RULES_FILE" ]; then
         while IFS='|' read -r p _ || [ -n "${p:-}" ]; do
             case "$p" in ''|\#*) continue ;; esac
             is_port "$p" || continue
             [ "$p" = "$own" ] && continue
             if [ "$p" -ge "$s" ] && [ "$p" -le "$e" ]; then
-                say_err "端口段 $s-$e 里包含另一条规则的端口 ${p}，会抢走它的 UDP 流量，换个端口段吧"
+                say_err "端口 $disp 里包含另一条规则的端口 ${p}，会抢走它的 UDP 流量，换个端口吧"
                 return 0
             fi
         done < "$RULES_FILE"
@@ -791,7 +894,8 @@ hop_conflict() {
             is_port "$p" && is_port "$a" && is_port "$b" || continue
             [ "$p" = "$own" ] && continue
             if [ "$s" -le "$b" ] && [ "$a" -le "$e" ]; then
-                say_err "端口段 $s-$e 跟端口 $p 的跳跃端口段 $a-$b 重叠了，换个端口段吧"
+                if [ "$a" = "$b" ]; then adisp="$a"; else adisp="$a-$b"; fi
+                say_err "端口 $disp 跟端口 $p 的跳跃端口 $adisp 重叠了，换个端口吧"
                 return 0
             fi
         done < "$HOP_FILE"
@@ -865,8 +969,12 @@ write_hop_script() {
     local -a lines=()
     if [ -f "$HOP_FILE" ]; then
         while IFS='|' read -r p s e || [ -n "${p:-}" ]; do
-            is_port "$p" && is_port "$s" && is_port "$e" && [ "$s" -lt "$e" ] || continue
-            lines+=("iptables -w 5 -t nat -A ZHUANFA_HOP -p udp --dport $s:$e -j REDIRECT --to-ports $p || ok=1")
+            is_port "$p" && is_port "$s" && is_port "$e" && [ "$s" -le "$e" ] || continue
+            if [ "$s" = "$e" ]; then
+                lines+=("iptables -w 5 -t nat -A ZHUANFA_HOP -p udp --dport $s -j REDIRECT --to-ports $p || ok=1")
+            else
+                lines+=("iptables -w 5 -t nat -A ZHUANFA_HOP -p udp --dport $s:$e -j REDIRECT --to-ports $p || ok=1")
+            fi
         done < "$HOP_FILE"
     fi
     tmp="$(mktemp "$CONF_DIR/.hop.sh.XXXXXX")" || return 1
@@ -907,11 +1015,12 @@ ensure_hop_hook() {
     write_service >/dev/null || say_warn "未能更新服务文件以自动恢复端口跳跃，请手动检查"
 }
 
-# 设置 / 关闭某个监听端口的端口跳跃：set_hop 端口 "起始-结束"（第二个参数留空 = 关闭）
+# 设置 / 关闭某个监听端口的端口跳跃：set_hop 端口 "规格"（第二个参数留空 = 关闭）
+# 规格是规范形式：单个端口、端口段、或逗号分隔的混写，如 21933,47893,20000-20010
 set_hop() {
-    local port="$1" range="${2:-}" s="" e="" tmp backup="" had_hop_file=0
-    if [ -n "$range" ]; then
-        parse_port_range "$range" s e || { say_err "端口段不合法：$range"; return 1; }
+    local port="$1" spec="${2:-}" tmp backup="" had_hop_file=0
+    if [ -n "$spec" ]; then
+        parse_hop_spec "$spec" spec || { say_err "跳跃端口不合法：$spec"; return 1; }
         ensure_iptables || return 1
     elif [ -z "$(get_hop "$port")" ]; then
         # 这条本来就没开跳跃。但前面 firewall-cmd --reload 之类的操作可能把
@@ -934,8 +1043,11 @@ set_hop() {
     if [ "$had_hop_file" -eq 1 ]; then
         awk -F'|' -v p="$port" '$1 != p' "$HOP_FILE" > "$tmp"
     fi
-    if [ -n "$range" ]; then
-        printf '%s|%s|%s\n' "$port" "$s" "$e" >> "$tmp"
+    if [ -n "$spec" ]; then
+        local s e
+        while read -r s e; do
+            printf '%s|%s|%s\n' "$port" "$s" "$e" >> "$tmp"
+        done < <(hop_spec_items "$spec")
     fi
     if ! mv -f "$tmp" "$HOP_FILE"; then
         rm -f "$tmp" "$backup"
@@ -959,7 +1071,7 @@ set_hop() {
         return 1
     fi
     rm -f "$backup"
-    [ -n "$range" ] && ensure_hop_hook
+    [ -n "$spec" ] && ensure_hop_hook
     return 0
 }
 
@@ -1108,9 +1220,9 @@ add_rule() {
     # 交互：直接调 add_rule，跟着向导一步步填（菜单 2 就是这么进来的）
     # 非交互：环境变量传参，适合老手写脚本调用：
     #   LISTEN_PORT=10000 TARGET_ADDR=1.2.3.4 TARGET_PORT=443 NOTE="备注" bash install.sh add
-    #   要端口跳跃再加 HOP_RANGE=20000-50000（不加 = 这条规则不开跳跃）
+    #   要端口跳跃再加 HOP_RANGE（一段端口如 20000-50000，单个端口如 "21933 47893"，混写如 "21933,47893,20000-20010"；不加 = 这条规则不开跳跃）
     local lport="${LISTEN_PORT:-}" raddr="${TARGET_ADDR:-}" rport="${TARGET_PORT:-}" note="${NOTE:-}"
-    local hop_range="${HOP_RANGE:-}" hop_s="" hop_e=""
+    local hop_range="${HOP_RANGE:-}"
     if [ -z "$lport$raddr$rport" ]; then
         # ---------------- 交互式向导 ----------------
         if [ ! -t 0 ]; then
@@ -1184,27 +1296,26 @@ add_rule() {
         # 第 4 步：端口跳跃（可选）
         echo ""
         say_info "【第 4 步】端口跳跃（可选）：只有目标是 Hysteria2 节点、并且你想用「端口跳跃」才需要开。"
-        say_info " 开了之后，客户端连本机一整段端口（比如 ${HOP_DEFAULT_RANGE}）都能用。"
+        say_info " 开了之后，客户端连本机这些端口（比如 ${HOP_DEFAULT_RANGE}）都能用。"
         say_info " 不知道是啥？直接回车跳过就行，不影响正常转发。"
         local old_hop hop_busy
         old_hop="$(get_hop "$lport")"
         if ask_yes "要开启端口跳跃吗" "$([ -n "$old_hop" ] && echo y || echo n)"; then
             while true; do
-                say_info " 填一段端口，格式：起始端口-结束端口。不懂就直接回车用默认的。"
-                ask "请输入跳跃端口段" "${old_hop:-$HOP_DEFAULT_RANGE}" hop_range || return 1
-                hop_range="$(printf '%s' "$hop_range" | tr -d '[:space:]')"
-                if ! parse_port_range "$hop_range" hop_s hop_e; then
-                    say_err "格式不对，要写成 20000-50000 这样，前面的数字要比后面小"
+                say_info " 填一段端口（如 20000-50000），或填几个单个端口，用空格或逗号隔开（如 21933 47893 32718 38244），混着写也行（如 21933,47893,20000-20010）。"
+                say_info " 不懂就直接回车用默认的。"
+                ask "请输入跳跃端口" "${old_hop:-$HOP_DEFAULT_RANGE}" hop_range || return 1
+                if ! parse_hop_spec "$hop_range" hop_range; then
+                    say_err "格式不对：一段端口写成 20000-50000，单个端口直接写数字，多个用空格或逗号隔开（21933 47893 32718 38244）"
                     continue
                 fi
-                hop_conflict "$lport" "$hop_s" "$hop_e" && continue
-                hop_busy="$(hop_udp_busy "$hop_s" "$hop_e")"
+                hop_conflict "$lport" "$hop_range" && continue
+                hop_busy="$(hop_spec_udp_busy "$hop_range")"
                 if [ -n "$hop_busy" ]; then
-                    say_warn "这段端口里已经有别的程序在用 UDP，开了跳跃它们就收不到 UDP 了："
+                    say_warn "这些端口里已经有别的程序在用 UDP，开了跳跃它们就收不到 UDP 了："
                     printf '%s\n' "$hop_busy" | head -n 5
-                    ask_yes "仍要用这个端口段吗（选 n 重新填一段）" "n" || continue
+                    ask_yes "仍要用这些端口吗（选 n 重新填）" "n" || continue
                 fi
-                hop_range="$hop_s-$hop_e"
                 break
             done
         else
@@ -1246,7 +1357,7 @@ add_rule() {
         lport="$(printf '%s' "$lport" | tr -d '[:space:]')"
         raddr="$(normalize_target_addr "$raddr")"
         rport="$(printf '%s' "$rport" | tr -d '[:space:]')"
-        hop_range="$(printf '%s' "$hop_range" | tr -d '[:space:]')"
+        # hop_range 不去掉空白：单个端口用空格分隔时，空白就是分隔符，parse_hop_spec 会处理
         is_port "$lport" || { say_err "LISTEN_PORT 不合法：$lport"; return 1; }
         is_target_addr "$raddr" || { say_err "TARGET_ADDR 不合法：$raddr"; return 1; }
         is_port "$rport" || { say_err "TARGET_PORT 不合法：$rport"; return 1; }
@@ -1255,10 +1366,9 @@ add_rule() {
             return 1
         fi
         if [ -n "$hop_range" ]; then
-            parse_port_range "$hop_range" hop_s hop_e || { say_err "HOP_RANGE 不合法：${hop_range}（要写成 20000-50000）"; return 1; }
-            hop_conflict "$lport" "$hop_s" "$hop_e" && return 1
-            [ -n "$(hop_udp_busy "$hop_s" "$hop_e")" ] && say_warn "端口段 $hop_s-$hop_e 里已有别的程序在用 UDP，开跳跃后它们会收不到 UDP"
-            hop_range="$hop_s-$hop_e"
+            parse_hop_spec "$hop_range" hop_range || { say_err "HOP_RANGE 不合法：${hop_range}（一段端口写 20000-50000，单个端口写数字，多个用逗号或空格隔开，如 21933,47893,20000-20010）"; return 1; }
+            hop_conflict "$lport" "$hop_range" && return 1
+            [ -n "$(hop_spec_udp_busy "$hop_range")" ] && say_warn "端口 $hop_range 里已有别的程序在用 UDP，开跳跃后它们会收不到 UDP"
         fi
     fi
     if [[ "$note" == *'|'* || "$note" == *$'\n'* || "$note" == *$'\r'* ]]; then
@@ -1285,9 +1395,14 @@ add_rule() {
         say_ok "端口跳跃已开启：本机 UDP ${hop_range} 都会转到这条规则"
         echo ""
         say_info "---------- 客户端怎么改 ----------"
-        echo " 原来节点里的服务器地址换成本机的，端口换成端口段："
-        echo "   hy2:// 链接 / Hysteria2 官方客户端：服务器写 ${pubip:-这台机器的IP}:${hop_range}"
-        echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: ${hop_range}"
+        echo " 原来节点里的服务器地址换成本机的："
+        if [[ "$hop_range" == *","* ]]; then
+            echo "   Hysteria2 官方客户端：在端口跳跃（ports）里填 ${hop_range}，服务器写 ${pubip:-这台机器的IP}"
+            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: [${hop_range}]"
+        else
+            echo "   hy2:// 链接 / Hysteria2 官方客户端：服务器写 ${pubip:-这台机器的IP}:${hop_range}"
+            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: ${hop_range}"
+        fi
         echo " 密码、SNI（域名）、证书设置这些都照旧，不要改"
         echo " 不想跳跃也行：端口直接填 ${lport}"
         echo ""
@@ -1523,11 +1638,11 @@ show_status() {
     if [ -f "$HOP_FILE" ] && grep -q '^[1-9]' "$HOP_FILE"; then
         echo ""
         say_info "端口跳跃规则（UDP）："
-        local p s e
-        while IFS='|' read -r p s e || [ -n "${p:-}" ]; do
-            is_port "$p" && is_port "$s" && is_port "$e" || continue
-            echo "  本机 UDP ${s}-${e}  →  中转端口 ${p}"
-        done < "$HOP_FILE"
+        local p hop
+        for p in $(awk -F'|' '$1 ~ /^[1-9][0-9]*$/ { print $1 }' "$HOP_FILE" | sort -un); do
+            hop="$(get_hop "$p")"
+            [ -n "$hop" ] && echo "  本机 UDP ${hop}  →  中转端口 ${p}"
+        done
         if [ "$(id -u)" -eq 0 ] && command -v iptables >/dev/null 2>&1; then
             if iptables -w 5 -t nat -S ZHUANFA_HOP >/dev/null 2>&1; then
                 say_ok "iptables 跳跃链（ZHUANFA_HOP）已加载"

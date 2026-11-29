@@ -196,6 +196,81 @@ if grep -q '^10000|' "$RULES_FILE"; then fail 'deleted rule still present'; fi
 # 无规则时 do_restart 应拒绝启动，防止空配置崩溃循环
 if do_restart >/dev/null 2>&1; then fail 'do_restart succeeded with no rules'; fi
 
+# ---------- 4b. 离散端口跳跃（单个端口与混写） ----------
+# parse_hop_spec 直接测试：规范化与非法输入
+out=""
+parse_hop_spec "47893 21933" out || fail 'parse_hop_spec space-separated failed'
+[ "$out" = '21933,47893' ] || fail "parse_hop_spec not sorted: $out"
+parse_hop_spec "21933,47893,20000-20010" out || fail 'parse_hop_spec mixed failed'
+[ "$out" = '20000-20010,21933,47893' ] || fail "parse_hop_spec mixed not normalised: $out"
+parse_hop_spec "20000:20010" out || fail 'parse_hop_spec colon range failed'
+[ "$out" = '20000-20010' ] || fail "parse_hop_spec colon not normalised: $out"
+parse_hop_spec "21933-21933" out || fail 'parse_hop_spec N-N failed'
+[ "$out" = '21933' ] || fail "parse_hop_spec N-N not normalised to single: $out"
+for bad_spec in "" "21933,21933" "21933,20000-50000" "0" "65536" "50000-20000" "abc" "21933-" "21933,abc" "0443" "21933,0443" "21933 21933"; do
+    if parse_hop_spec "$bad_spec" out >/dev/null 2>&1; then fail "parse_hop_spec accepted bad spec: $bad_spec"; fi
+done
+hop_spec_items '21933,20000-20010' | grep -qx '21933 21933' || fail 'hop_spec_items missing single port'
+hop_spec_items '21933,20000-20010' | grep -qx '20000 20010' || fail 'hop_spec_items missing range'
+
+# 离散端口：空格分隔的单个端口
+LISTEN_PORT=10000 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=discrete HOP_RANGE="21933 47893 32718 38244"
+add_rule >/dev/null || fail 'add with discrete hop ports'
+grep -qxF '10000|21933|21933' "$HOP_FILE" || fail 'discrete hop port 21933 not recorded'
+grep -qxF '10000|47893|47893' "$HOP_FILE" || fail 'discrete hop port 47893 not recorded'
+grep -qxF '10000|32718|32718' "$HOP_FILE" || fail 'discrete hop port 32718 not recorded'
+grep -qxF '10000|38244|38244' "$HOP_FILE" || fail 'discrete hop port 38244 not recorded'
+grep -qF -- '--dport 21933 -j REDIRECT --to-ports 10000' "$HOP_SCRIPT" || fail 'hop script missing single-port redirect'
+grep -qF -- '--dport 47893 -j REDIRECT --to-ports 10000' "$HOP_SCRIPT" || fail 'hop script missing single-port redirect 47893'
+if grep -qF -- '--dport 21933:21933' "$HOP_SCRIPT"; then fail 'single port used colon range in hop script'; fi
+[ "$(get_hop 10000)" = '21933,32718,38244,47893' ] || fail "get_hop discrete ports not normalised: $(get_hop 10000)"
+list_rules | grep -F '21933,32718,38244,47893' >/dev/null || fail 'discrete hop ports not listed'
+
+# 逗号分隔与混合写法（另一条规则，不冲突）
+LISTEN_PORT=10001 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=mixed HOP_RANGE="30001,30002,31000-31010"
+add_rule >/dev/null || fail 'add with mixed hop spec'
+grep -qxF '10001|30001|30001' "$HOP_FILE" || fail 'mixed hop port 30001 not recorded'
+grep -qxF '10001|30002|30002' "$HOP_FILE" || fail 'mixed hop port 30002 not recorded'
+grep -qxF '10001|31000|31010' "$HOP_FILE" || fail 'mixed hop range 31000-31010 not recorded'
+[ "$(get_hop 10001)" = '30001,30002,31000-31010' ] || fail "get_hop mixed spec not normalised: $(get_hop 10001)"
+grep -qF -- '--dport 31000:31010 -j REDIRECT --to-ports 10001' "$HOP_SCRIPT" || fail 'hop script missing mixed range redirect'
+
+# 非法输入必须拒绝，且不写 hop.list
+for bad_hop in "21933,21933" "21933,20000-50000" "0" "65536" "50000-20000" "abc" "21933-" "21933,abc" "21933,21933-21933" "0443" "21933,0443"; do
+    LISTEN_PORT=10002 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=bad HOP_RANGE="$bad_hop"
+    if add_rule >/dev/null 2>&1; then fail "bad HOP_RANGE accepted: $bad_hop"; fi
+    if grep -q '^10002|' "$HOP_FILE"; then fail "bad HOP_RANGE wrote hop.list: $bad_hop"; fi
+done
+
+# 冲突：已有跳跃 10000 的离散端口 21933
+LISTEN_PORT=10002 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=conflict HOP_RANGE=21933
+if add_rule >/dev/null 2>&1; then fail 'discrete hop port conflicting with existing hop accepted'; fi
+HOP_RANGE=21900-22000
+if add_rule >/dev/null 2>&1; then fail 'hop range containing existing discrete port accepted'; fi
+if grep -q '^10002|' "$HOP_FILE"; then fail 'conflicting hop wrote hop.list'; fi
+# 监听端口落在已有离散跳跃里
+LISTEN_PORT=21933 HOP_RANGE=
+if add_rule >/dev/null 2>&1; then fail 'listen port inside existing discrete hop accepted'; fi
+
+# 删除规则后该端口的跳跃行全部清除
+LISTEN_PORT=10000
+del_rule >/dev/null || fail 'delete discrete hop rule'
+if grep -q '^10000|' "$HOP_FILE"; then fail 'discrete hop lines left after delete'; fi
+if grep -q -- '--dport 21933' "$HOP_SCRIPT"; then fail 'hop script still redirects discrete port after delete'; fi
+LISTEN_PORT=10001
+del_rule >/dev/null || fail 'delete mixed hop rule'
+if grep -q '^10001|' "$HOP_FILE"; then fail 'mixed hop lines left after delete'; fi
+
+# 覆盖旧规则（HOP_RANGE 为空）后旧跳跃清除
+LISTEN_PORT=10000 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=again HOP_RANGE="21933 47893"
+add_rule >/dev/null || fail 're-add discrete hop rule'
+grep -qxF '10000|21933|21933' "$HOP_FILE" || fail 're-added discrete hop not recorded'
+LISTEN_PORT=10000 HOP_RANGE=
+add_rule >/dev/null || fail 'overwrite discrete hop rule without hopping'
+if grep -q '^10000|' "$HOP_FILE"; then fail 'old discrete hop kept after overwrite'; fi
+if grep -q REDIRECT "$HOP_SCRIPT"; then fail 'hop script still redirects after overwrite'; fi
+del_rule >/dev/null || fail 'delete overwritten rule'
+
 # ---------- 5. 防火墙归属、ufw 误判防护、firewalld 重载次数、save_firewall 不误装包 ----------
 eval "$original_open_firewall"
 eval "$original_close_firewall"
@@ -366,4 +441,4 @@ if do_install >/dev/null 2>&1; then fail 'failed upgrade reported success'; fi
 grep -q 'echo old' "$BIN_PATH" || fail 'previous realm binary not restored'
 [ "$restart_count" -eq 2 ] || fail 'previous realm service not restarted'
 
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, shortcut, upgrade recovery\n'
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery\n'

@@ -28,6 +28,19 @@ set -u
 # ==================== 全局配置（一般不用改） ====================
 REALM_PIN_VERSION="v2.9.6"              # 脚本内置的 realm 版本号
                                         # 安装时会先联网查官方最新版，查不到就用这个保底
+# F9：内置保底版（v2.9.6）各架构包的官方 SHA256，取自 GitHub releases API
+# 的 asset digest 字段（2026-11-29 直连 github.com 下载 4 个包实测哈希，
+# 其中 aarch64 包 f4c0318d… 与 API 返回的 digest 前缀一致）。只对
+# REALM_PIN_VERSION 有效；新版的 digest 改走 API 查（fetch_realm_digest）。
+realm_pinned_sha256() {
+    case "$1" in
+        x86_64-unknown-linux-musl) echo "b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65" ;;
+        aarch64-unknown-linux-musl) echo "f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488" ;;
+        armv7-unknown-linux-musleabihf) echo "ceedaf367c78f911eac227b2b88b3132f964d05a8b71f7a6a7e429dc78ec1862" ;;
+        arm-unknown-linux-musleabihf) echo "2e83ca031a96aa171df45f9d929807cd8d2671384698ae2ab54a62d6c347c48c" ;;
+        *) return 1 ;;
+    esac
+}
 UPSTREAM_REPO="zhboner/realm"           # realm 官方 GitHub 仓库
 BIN_PATH="/usr/local/bin/realm"         # realm 二进制文件装到哪里
 CONF_DIR="/etc/realm"                   # 放配置的目录
@@ -41,7 +54,64 @@ SHORTCUT="/usr/local/bin/zhuanfa"       # 快捷命令：装好后终端输入 z
 SYSTEMD_UNIT="/etc/systemd/system/realm.service"
 OPENRC_INIT="/etc/init.d/realm"
 CURL_LOG="$(mktemp "${TMPDIR:-/tmp}/zhuanfa-curl.XXXXXX")" || exit 1
-trap 'rm -f "$CURL_LOG"' EXIT
+# F36：下载/安装中途被 Ctrl-C 打断时，/tmp 会留下 tmpdir（含 tarball）、
+# staged 二进制、old_bin 备份。用登记表统一清理：EXIT 时清掉所有已登记项，
+# INT/TERM 时先退出（触发 EXIT 清理），不留垃圾。
+CLEANUP_PATHS=()
+register_cleanup() { [ -n "${1:-}" ] && CLEANUP_PATHS+=("$1"); }
+unregister_cleanup() {
+    local _p="${1:-}" _i
+    [ "${#CLEANUP_PATHS[@]}" -eq 0 ] && return 0
+    for _i in "${!CLEANUP_PATHS[@]}"; do
+        if [ "${CLEANUP_PATHS[$_i]}" = "$_p" ]; then unset "CLEANUP_PATHS[$_i]"; fi
+    done
+}
+cleanup_temp_files() {
+    local _p
+    for _p in "${CLEANUP_PATHS[@]:-}"; do
+        [ -n "$_p" ] && rm -rf "$_p"
+    done
+    rm -f "$CURL_LOG"
+}
+trap 'cleanup_temp_files' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# F21：并发锁。两个终端同时加/删规则会丢规则（读-改-写没锁）。
+# main() 分发前拿一把非阻塞锁（flock -n），持有整个进程，退出时 fd 自动释放。
+# 注意：不要用阻塞式 flock，会挂住。直接调函数（如 del_rule）的场景也可手动调这组函数。
+LOCK_FD=""
+acquire_lock() {
+    # $1=锁文件（默认 $CONF_DIR/.lock）。
+    # 返回 0=已持有；1=拿不到（本进程已持有、缺 flock 命令、建不出锁文件）；
+    # 2=另一个 zhuanfa 会话正在运行。
+    local lock_file="${1:-$CONF_DIR/.lock}"
+    if [ -n "${LOCK_FD:-}" ]; then
+        say_err "本进程已持有并发锁"
+        return 1
+    fi
+    if ! command -v flock >/dev/null 2>&1; then
+        say_err "缺少 flock 命令，无法加并发锁（请安装 util-linux）；为避免两个会话同时改规则，已停止"
+        return 1
+    fi
+    mkdir -p "$(dirname "$lock_file")" 2>/dev/null || { say_err "无法创建锁文件目录：$(dirname "$lock_file")"; return 1; }
+    exec {LOCK_FD}>"$lock_file" 2>/dev/null || { LOCK_FD=""; say_err "无法创建锁文件：$lock_file"; return 1; }
+    if ! flock -n "$LOCK_FD" 2>/dev/null; then
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        LOCK_FD=""
+        say_err "另一个 zhuanfa 会话正在运行（锁：$lock_file），请稍后再试"
+        return 2
+    fi
+    return 0
+}
+release_lock() {
+    if [ -n "${LOCK_FD:-}" ]; then
+        flock -u "$LOCK_FD" 2>/dev/null || true
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        LOCK_FD=""
+    fi
+    return 0
+}
 
 # 下载镜像前缀（按顺序挨个试）。
 # 有些 VPS 直连 GitHub 很慢甚至连不上，后面几个是加速镜像，
@@ -56,6 +126,7 @@ MIRROR_PREFIXES=(
 # 系统信息（detect_os 函数会自动填好）
 PKG_MGR=""      # 包管理器：apt-get（Debian/Ubuntu）或 apk（Alpine）
 INIT_SYSTEM=""  # 服务管理：systemd 或 openrc
+UFW_INACTIVE_WARNED=0  # F32：ufw 未启用警告每个进程只提醒一次
 
 # ==================== 彩色输出小工具 ====================
 # 为了让重要信息一眼能看到：绿色=成功，黄色=提醒，红色=出错，蓝色=说明
@@ -190,10 +261,19 @@ is_target_addr() {
 }
 
 is_loopback_addr() {
-    case "${1:-}" in
-        127.0.0.1|localhost|LOCALHOST|::1|0:0:0:0:0:0:0:1) return 0 ;;
-        *) return 1 ;;
+    # 先转小写再比对（LocalHost/LOCALHOST 都算）；127.0.0.0/8 整个段都算回环
+    local _lb="${1:-}"
+    _lb="$(printf '%s' "$_lb" | tr '[:upper:]' '[:lower:]')"
+    case "$_lb" in
+        localhost|::1|0:0:0:0:0:0:0:1) return 0 ;;
     esac
+    if is_ipv4 "$_lb" && [[ "$_lb" =~ ^127\. ]]; then return 0; fi
+    # IPv4 映射地址 ::ffff:127.x.x.x
+    if [[ "$_lb" =~ ^::ffff:127\. ]]; then
+        local _mapped="${_lb#::ffff:}"
+        is_ipv4 "$_mapped" && return 0
+    fi
+    return 1
 }
 
 # 通用提问函数：ask "提示语" "默认值" 变量名
@@ -290,13 +370,31 @@ apt_install_retry() {
     done
 }
 
+apk_install_retry() {
+    # 与 apt_install_retry 对称：apk 也重试 3 次（网络抖动时直接失败太冤）。
+    local i
+    for i in 1 2 3; do
+        if apk add --no-cache "$@" >"$CURL_LOG" 2>&1; then
+            return 0
+        fi
+        if [ "$i" -eq 3 ]; then
+            say_err "依赖安装失败（试了 3 次），最后几行日志："
+            tail -n 8 "$CURL_LOG" 2>/dev/null | sed 's/^/  /'
+            return 1
+        fi
+        say_warn "第 $i 次安装没成功，5 秒后重试…"
+        sleep 5
+    done
+}
+
 install_deps() {
-    # 脚本依赖的小工具：curl 下载、tar 解压、ss 看端口占用、ca-certificates 校验 HTTPS 证书
-    say_step "检查必备小工具（curl/tar/ss/ca-certificates）"
+    # 脚本依赖的小工具：curl 下载、tar 解压、ss 看端口占用、timeout 给目标探测做超时、ca-certificates 校验 HTTPS 证书
+    say_step "检查必备小工具（curl/tar/ss/timeout/ca-certificates）"
     local need=()
     command -v curl >/dev/null 2>&1 || need+=("curl")
     command -v tar  >/dev/null 2>&1 || need+=("tar")
     command -v ss   >/dev/null 2>&1 || need+=("iproute2")  # ss 在 iproute2 包里
+    command -v timeout >/dev/null 2>&1 || need+=("coreutils")  # F37：timeout 在 coreutils 包里，缺了目标探测会没有超时
     [ -e /etc/ssl/certs/ca-certificates.crt ] || need+=("ca-certificates")
     if [ "${#need[@]}" -eq 0 ]; then
         say_ok "小工具都齐了"
@@ -306,11 +404,7 @@ install_deps() {
     if [ "$PKG_MGR" = "apt-get" ]; then
         apt_install_retry "${need[@]}" || return 1
     else
-        if ! apk add --no-cache "${need[@]}" >"$CURL_LOG" 2>&1; then
-            say_err "依赖安装失败，最后几行日志："
-            tail -n 8 "$CURL_LOG" 2>/dev/null | sed 's/^/  /'
-            return 1
-        fi
+        apk_install_retry "${need[@]}" || return 1
     fi
     say_ok "小工具安装完成"
 }
@@ -350,12 +444,32 @@ get_realm_version() {
     echo "$ver"
 }
 
+# F9：查某版本某架构包的官方 SHA256（GitHub releases API 的 asset digest 字段）。
+# 输出 64 位十六进制（不含 sha256: 前缀）；查不到返回 1。
+# 注意：asset 对象里 name 在 digest 前面，先定位到该包名那行，再取其后的 digest。
+fetch_realm_digest() {
+    local ver="$1" asset="$2" api_json digest=""
+    api_json="$(curl -fsSL --connect-timeout 8 --max-time 15 \
+        "https://api.github.com/repos/$UPSTREAM_REPO/releases/tags/$ver" 2>/dev/null)" || return 1
+    digest="$(printf '%s\n' "$api_json" | awk -v name="realm-$asset.tar.gz" '
+        /"name":/ { found = (index($0, "\"" name "\"") > 0) }
+        found && /"digest": *"sha256:[0-9a-f]+/ {
+            if (match($0, /sha256:[0-9a-f]+/)) { print substr($0, RSTART + 7, RLENGTH - 7); exit }
+        }')"
+    [ -n "$digest" ] || return 1
+    printf '%s\n' "$digest"
+}
+
 download_realm() {
-    # $1=版本号  $2=架构包名  $3=保存路径
+    # $1=版本号  $2=架构包名  $3=保存路径  $4=期望的 SHA256（可空；为空则不校验）
     # 按 MIRROR_PREFIXES 的顺序挨个试，哪个成功用哪个。
-    local ver="$1" asset="$2" dest="$3"
+    local ver="$1" asset="$2" dest="$3" want_sha="${4:-}"
     local rel="/$UPSTREAM_REPO/releases/download/$ver/realm-$asset.tar.gz"
-    local prefix url
+    local prefix url got_sha
+    if [ -n "$want_sha" ] && ! command -v sha256sum >/dev/null 2>&1; then
+        say_err "缺少 sha256sum 命令，无法校验下载包，已停止安装"
+        return 1
+    fi
     for prefix in "${MIRROR_PREFIXES[@]}"; do
         url="${prefix}${rel}"
         say_info "尝试下载：$url"
@@ -363,6 +477,14 @@ download_realm() {
         # -L：跟随跳转；--connect-timeout 10：10 秒连不上就换源
         # --max-time 300：单个源最多等 5 分钟，免得卡死
         if curl -fSL --connect-timeout 10 --max-time 300 -o "$dest" "$url" 2>"$CURL_LOG"; then
+            # F9：先验 SHA256 再验包内容；不匹配就换下一个源（镜像可能被投毒或下错包）
+            if [ -n "$want_sha" ]; then
+                got_sha="$(sha256sum "$dest" 2>/dev/null | awk '{ print $1 }')"
+                if [ "$got_sha" != "$want_sha" ]; then
+                    say_warn "下载包的 SHA256 与官方不符（可能被篡改或下错了包），换下一个源"
+                    continue
+                fi
+            fi
             # 简单验货：压缩包里必须能解出名叫 realm（或 ./realm）的文件
             if tar -tzf "$dest" 2>/dev/null | grep -Eq '^(\./)?realm$'; then
                 say_ok "下载成功，验货通过"
@@ -391,9 +513,27 @@ install_realm_bin() {
     asset="$(detect_arch)" || return 1
     ver="$(get_realm_version)"
     say_info "目标安装包：realm-${asset}.tar.gz（版本 ${ver}）"
+    # F9：定期望 SHA256。保底版用内置常量；新版问 GitHub API；都拿不到就明确
+    # 告诉用户本次不校验，让用户确认后再装（默认不装）。
+    local want_sha=""
+    if [ "$ver" = "$REALM_PIN_VERSION" ]; then
+        want_sha="$(realm_pinned_sha256 "$asset" || true)"
+    fi
+    if [ -z "$want_sha" ]; then
+        want_sha="$(fetch_realm_digest "$ver" "$asset" 2>/dev/null || true)"
+    fi
+    if [ -z "$want_sha" ]; then
+        say_warn "拿不到版本 $ver 的官方 SHA256，本次安装无法校验下载包是否被篡改"
+        if ! ask_yes "是否继续安装（不校验，有风险）" "n"; then
+            say_info "已取消安装"
+            return 1
+        fi
+    fi
     tmpdir="$(mktemp -d)" || return 1
-    if ! download_realm "$ver" "$asset" "$tmpdir/realm.tar.gz"; then
+    register_cleanup "$tmpdir"
+    if ! download_realm "$ver" "$asset" "$tmpdir/realm.tar.gz" "$want_sha"; then
         rm -rf "$tmpdir"
+        unregister_cleanup "$tmpdir"
         return 1
     fi
     say_info "正在解压安装…"
@@ -402,22 +542,43 @@ install_realm_bin() {
         || ! chmod +x "$tmpdir/realm" \
         || ! "$tmpdir/realm" --help >/dev/null 2>&1; then
         rm -rf "$tmpdir"
+        unregister_cleanup "$tmpdir"
         say_err "下载的 realm 无法运行，原版本未被覆盖"
         return 1
     fi
     bin_dir="$(dirname "$BIN_PATH")"
-    mkdir -p "$bin_dir" || { rm -rf "$tmpdir"; return 1; }
-    staged="$(mktemp "${BIN_PATH}.XXXXXX")" || { rm -rf "$tmpdir"; return 1; }
+    mkdir -p "$bin_dir" || { rm -rf "$tmpdir"; unregister_cleanup "$tmpdir"; return 1; }
+    staged="$(mktemp "${BIN_PATH}.XXXXXX")" || { rm -rf "$tmpdir"; unregister_cleanup "$tmpdir"; return 1; }
+    register_cleanup "$staged"
     if ! cp "$tmpdir/realm" "$staged" || ! chmod +x "$staged" || ! mv -f "$staged" "$BIN_PATH"; then
         rm -f "$staged"
         rm -rf "$tmpdir"
+        unregister_cleanup "$staged"
+        unregister_cleanup "$tmpdir"
         say_err "安装 realm 文件失败，原版本未被覆盖"
         return 1
     fi
     rm -rf "$tmpdir"
-    # 最终验货：二进制必须能跑起来（架构不对时这里会挂）
+    unregister_cleanup "$staged"
+    unregister_cleanup "$tmpdir"
+    # 最终验货：二进制必须能跑起来（架构不对时这里会挂），且版本要与目标版本一致。
+    # F19：先跑 --version 核对（realm 输出如 "Realm 2.9.6 ..."），不支持再看 --help 首行；
+    # 两处都拿不到版本号时只警告不断言（realm 的 --help 首行是简介、没有版本号）。
     if "$BIN_PATH" --help >/dev/null 2>&1; then
-        say_ok "realm 安装成功：${BIN_PATH}（版本 ${ver}）"
+        local got_ver="" want_ver="${ver#v}"
+        got_ver="$("$BIN_PATH" --version 2>/dev/null | head -n 1 || true)"
+        if [ -z "$got_ver" ]; then
+            got_ver="$("$BIN_PATH" --help 2>/dev/null | head -n 1 || true)"
+        fi
+        if [ -z "$got_ver" ]; then
+            say_warn "无法核对 realm 版本（--version/--help 均未输出版本号），已按能运行放行"
+            say_ok "realm 安装成功：${BIN_PATH}（版本 ${ver}，未核对）"
+        elif [[ "$got_ver" == *"$want_ver"* ]]; then
+            say_ok "realm 安装成功：${BIN_PATH}（版本 ${ver}）"
+        else
+            say_err "下载的 realm 版本与目标版本不符（目标 ${ver}，实际：${got_ver}），原版本未被覆盖"
+            return 1
+        fi
     else
         say_err "文件装好了但运行失败，可能是 CPU 架构不匹配，请检查"
         return 1
@@ -425,7 +586,6 @@ install_realm_bin() {
 }
 
 # ==================== 服务管理（屏蔽 systemd / OpenRC 差异） ====================
-service_start()   { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm start;   else systemctl start realm;   fi; }
 service_stop()    { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm stop;    else systemctl stop realm;    fi; }
 service_restart() { if [ "$INIT_SYSTEM" = "openrc" ]; then rc-service realm restart; else systemctl restart realm; fi; }
 service_enable() {
@@ -450,15 +610,36 @@ service_is_enabled() {
     fi
 }
 
+# F12：重启服务并等它真正起来：重启一次，之后最多等 3 秒（每秒查一次 service_is_active）。
+# 服务启动稍慢时，单次 sleep 1 就判失败会误触发回滚；change_rules / do_install / do_restart 共用。
+wait_service_active() {
+    service_restart || return 1
+    local attempt
+    for attempt in 1 2 3; do
+        sleep 1
+        service_is_active && return 0
+    done
+    return 1
+}
+
 write_service() {
     # 给 realm 写服务文件，并设开机自启。
     # 服务文件是脚本自己生成的，不依赖系统自带——
     # Alpine 很多软件包根本不带 OpenRC 脚本，这个坑我们替你踩过了。
+    # F5：写临时文件 + mv 原子替换，写一半失败不会留下截断的 unit；
+    # 覆盖旧 unit 前先备份一份，daemon-reload / 开机自启失败时恢复旧文件。
     say_step "配置 realm 系统服务（开机自启）"
-    mkdir -p "$CONF_DIR"
+    mkdir -p "$CONF_DIR" || return 1
+    local svc_file="$SYSTEMD_UNIT" svc_tmp="" svc_bak=""
+    [ "$INIT_SYSTEM" = "openrc" ] && svc_file="$OPENRC_INIT"
+    mkdir -p "$(dirname "$svc_file")" || { say_err "创建服务目录失败：$(dirname "$svc_file")"; return 1; }
+    if [ -f "$svc_file" ]; then
+        svc_bak="$(mktemp "$(dirname "$svc_file")/.realm-service.bak.XXXXXX")" || return 1
+        cp -p "$svc_file" "$svc_bak" || { rm -f "$svc_bak"; say_err "备份服务文件失败：$svc_file"; return 1; }
+    fi
+    svc_tmp="$(mktemp "$(dirname "$svc_file")/.realm-service.XXXXXX")" || { rm -f "$svc_bak"; return 1; }
     if [ "$INIT_SYSTEM" = "systemd" ]; then
-        mkdir -p "$(dirname "$SYSTEMD_UNIT")"
-        cat > "$SYSTEMD_UNIT" <<'EOF'
+        cat > "$svc_tmp" <<'EOF'
 [Unit]
 Description=realm 高性能端口转发
 After=network-online.target firewalld.service ufw.service netfilter-persistent.service
@@ -476,11 +657,9 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-        systemctl daemon-reload || { say_err "systemd daemon-reload 失败"; return 1; }
     else
         # OpenRC：realm 自己不会转后台，靠 command_background=true 让 OpenRC 托管它
-        mkdir -p "$(dirname "$OPENRC_INIT")"
-        cat > "$OPENRC_INIT" <<'EOF'
+        cat > "$svc_tmp" <<'EOF'
 #!/sbin/openrc-run
 name="realm 高性能端口转发"
 command="/usr/local/bin/realm"
@@ -499,9 +678,28 @@ start_pre() {
     return 0
 }
 EOF
-        chmod +x "$OPENRC_INIT"
+        chmod +x "$svc_tmp" || { rm -f "$svc_tmp" "$svc_bak"; say_err "设置服务文件权限失败"; return 1; }
     fi
-    service_enable || { say_err "设置 realm 开机自启失败"; return 1; }
+    if ! mv -f "$svc_tmp" "$svc_file"; then
+        rm -f "$svc_tmp" "$svc_bak"
+        say_err "写入服务文件失败：$svc_file"
+        return 1
+    fi
+    if [ "$INIT_SYSTEM" = "systemd" ]; then
+        if ! systemctl daemon-reload; then
+            say_err "systemd daemon-reload 失败"
+            [ -n "$svc_bak" ] && { cp -p "$svc_bak" "$svc_file" 2>/dev/null; systemctl daemon-reload >/dev/null 2>&1 || true; }
+            rm -f "$svc_bak"
+            return 1
+        fi
+    fi
+    if ! service_enable; then
+        say_err "设置 realm 开机自启失败"
+        [ -n "$svc_bak" ] && { cp -p "$svc_bak" "$svc_file" 2>/dev/null; [ "$INIT_SYSTEM" = "systemd" ] && systemctl daemon-reload >/dev/null 2>&1 || true; }
+        rm -f "$svc_bak"
+        return 1
+    fi
+    rm -f "$svc_bak"
     say_ok "服务已配置，开机自动启动"
 }
 
@@ -512,8 +710,8 @@ EOF
 #   10000|8.8.8.8|443|转发到香港落地机
 ensure_rules_file() {
     if [ ! -f "$RULES_FILE" ]; then
-        mkdir -p "$CONF_DIR"
-        printf '# 格式：监听端口|目标地址|目标端口|备注\n' > "$RULES_FILE"
+        mkdir -p "$CONF_DIR" || { say_err "创建配置目录失败：$CONF_DIR"; return 1; }
+        printf '# 格式：监听端口|目标地址|目标端口|备注\n' > "$RULES_FILE" || { say_err "创建规则文件失败：$RULES_FILE"; return 1; }
     fi
 }
 
@@ -527,6 +725,8 @@ is_valid_rule_fields() {
 
 gen_config() {
     # 每次增删规则后都调它，根据 rules.list 重新生成 realm 的 config.json（原子替换）
+    # F20：监听端口重复即失败（调用方走回滚），不让手改坏的 rules.list 直接击垮服务；
+    # 失败时不碰旧 config.json。
     mkdir -p "$CONF_DIR" || return 1
     local tmp
     tmp="$(mktemp "$CONF_DIR/.config.json.XXXXXX")" || return 1
@@ -537,9 +737,16 @@ gen_config() {
         echo '  "network": {"no_tcp": false, "use_udp": true},'
         echo '  "endpoints": ['
         local first=1 lport raddr rport note
+        local -A seen_ports=()
         if [ -f "$RULES_FILE" ]; then
             while IFS='|' read -r lport raddr rport note || [ -n "${lport:-}" ]; do
                 is_valid_rule_fields "${lport:-}" "${raddr:-}" "${rport:-}" || continue
+                if [ -n "${seen_ports[$lport]:-}" ]; then
+                    say_err "规则文件里监听端口 $lport 重复了，请先修正：$RULES_FILE"
+                    rm -f "$tmp"
+                    return 1
+                fi
+                seen_ports[$lport]=1
                 if [ "$first" -eq 1 ]; then first=0; else echo ","; fi
                 # 监听地址写 0.0.0.0：本机所有 IPv4 地址都能连
                 printf '    {"listen": "0.0.0.0:%s", "remote": "%s"}' \
@@ -561,9 +768,15 @@ rule_exists() {
 
 has_rules() {
     [ -f "$RULES_FILE" ] || return 1
-    local lport raddr rport note
+    local lport raddr rport note warned=0
     while IFS='|' read -r lport raddr rport note || [ -n "${lport:-}" ]; do
         is_valid_rule_fields "${lport:-}" "${raddr:-}" "${rport:-}" && return 0
+        # 空行与注释行不算；其余非法行只警告一次（不逐行刷屏）
+        case "${lport:-}" in ''|\#*) continue ;; esac
+        if [ "$warned" -eq 0 ]; then
+            warned=1
+            say_warn "规则文件里有非法行，已跳过：$RULES_FILE"
+        fi
     done < "$RULES_FILE"
     return 1
 }
@@ -589,8 +802,25 @@ open_firewall() {
                 if ! printf '%s\n' "$ufw_out" | awk -v rule="$port/$proto" -v bare="$port" '
                     ($1 == rule || $1 == bare) && $2 == "ALLOW" && ($3 == "Anywhere" || ($3 == "IN" && $4 == "Anywhere")) { found=1 }
                     END { exit !found }'; then
+                    # F16：同端口已有 DENY/REJECT 时，ufw 按顺序先匹配前面的 DENY，
+                    # 后补的 ALLOW 不生效。只警告、不自动 ufw insert 1 allow
+                    #（插队改规则顺序会让用户困惑），让用户自己处理。
+                    if printf '%s\n' "$ufw_out" | awk -v rule="$port/$proto" -v bare="$port" '
+                        ($1 == rule || $1 == bare) && ($2 == "DENY" || $2 == "REJECT") { found=1 }
+                        END { exit !found }'; then
+                        say_warn "ufw 里已有 $port/$proto 的 DENY/REJECT 规则（排在前面会先匹配），即使补一条 ALLOW 也可能不生效；请用 ufw status numbered 查看并手动处理"
+                    fi
                     if ufw allow "$port/$proto" >/dev/null 2>&1; then
                         record_firewall_rule "$port" ufw "$proto" || { say_warn "无法记录 $port/$proto 的防火墙归属"; failed=1; }
+                        # F16：成功后复核 ufw status，确认 ALLOW 真的生效了
+                        local ufw_out2
+                        ufw_out2="$(LC_ALL=C ufw status 2>/dev/null || true)"
+                        if ! printf '%s\n' "$ufw_out2" | awk -v rule="$port/$proto" -v bare="$port" '
+                            ($1 == rule || $1 == bare) && $2 == "ALLOW" && ($3 == "Anywhere" || ($3 == "IN" && $4 == "Anywhere")) { found=1 }
+                            END { exit !found }'; then
+                            say_warn "ufw 放行 $port/$proto 后复核未见 ALLOW 生效，请检查 ufw 规则顺序"
+                            failed=1
+                        fi
                     else
                         say_warn "ufw 放行 $port/$proto 失败，请检查防火墙"
                         failed=1
@@ -599,6 +829,12 @@ open_firewall() {
             done
             if [ "$failed" -eq 0 ]; then say_ok "系统防火墙已放行 ${port}（ufw，TCP+UDP）"; fi
             return "$failed"
+        fi
+        # F32：ufw 装着但没启用——后面会绕过 ufw 直接写 iptables/firewalld，
+        # 之后 ufw enable 会冲掉这些规则。每个进程只提醒一次。
+        if [ "${UFW_INACTIVE_WARNED:-0}" -eq 0 ]; then
+            UFW_INACTIVE_WARNED=1
+            say_warn "ufw 已安装但未启用：本次绕过 ufw 直接写 iptables/firewalld；之后执行 ufw enable 会冲掉这些规则，建议先启用 ufw（ufw enable）或确认一直走 iptables"
         fi
     fi
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
@@ -624,10 +860,11 @@ open_firewall() {
     fi
     if command -v iptables >/dev/null 2>&1; then
         # 已有规则可能是管理员手工添加的，不登记为本脚本所有。
+        # F17：新加的规则带 --comment "zhuanfa-<port>" 备注，回收时只删自己的。
         local ipt_changed=0
         for proto in tcp udp; do
-            if ! iptables -w 5 -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
-                if iptables -w 5 -I INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+            if ! iptables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
+                if iptables -w 5 -I INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
                     ipt_changed=1
                     record_firewall_rule "$port" iptables "$proto" || { say_warn "无法记录 $port/$proto 的防火墙归属"; failed=1; }
                 else
@@ -636,7 +873,15 @@ open_firewall() {
                 fi
             fi
         done
-        [ "$ipt_changed" -eq 1 ] && save_firewall 1  # 规则存盘，重启后还在
+        # F15：存盘失败要警告（重启后放行可能失效），并算本次放行未完成
+        if [ "$ipt_changed" -eq 1 ]; then
+            local _svrc=0
+            save_firewall 1 || _svrc=$?
+            if [ "$_svrc" -ne 0 ]; then
+                say_warn "iptables 规则已放行但存盘失败（save_firewall 返回 $_svrc），重启后 $port 的放行可能失效"
+                failed=1
+            fi
+        fi
         if [ "$failed" -eq 0 ]; then say_ok "系统防火墙已放行 ${port}（iptables，TCP+UDP）"; fi
         return "$failed"
     fi
@@ -644,10 +889,35 @@ open_firewall() {
     return 1
 }
 
+# ufw status 里是否有本脚本口径的放行规则（$1=端口 $2=tcp|udp）。
+# 与 open_firewall 的判断一致：ALLOW 且来源 Anywhere；DENY、限来源 IP 的不算。
+ufw_rule_present() {
+    local port="$1" proto="$2" ufw_out
+    ufw_out="$(LC_ALL=C ufw status 2>/dev/null || true)"
+    printf '%s\n' "$ufw_out" | awk -v rule="$port/$proto" -v bare="$port" '
+        ($1 == rule || $1 == bare) && $2 == "ALLOW" && ($3 == "Anywhere" || ($3 == "IN" && $4 == "Anywhere")) { found=1 }
+        END { exit !found }'
+}
+
+# ufw status numbered 里 $1/$2 的 ALLOW 规则有几条（F17：多条就含糊不清）。
+# 输出数字；ufw status numbered 读不到时输出空并返回 1。
+ufw_allow_count() {
+    local port="$1" proto="$2" numbered
+    numbered="$(LC_ALL=C ufw status numbered 2>/dev/null)" || return 1
+    [ -n "$numbered" ] || return 1
+    printf '%s\n' "$numbered" | awk -v rule="$port/$proto" -v bare="$port" '
+        { f=1; if ($1 ~ /^\[/) f=3
+          if (($f == rule || $f == bare) && $(f+1) == "ALLOW" && ($(f+2) == "Anywhere" || ($(f+2) == "IN" && $(f+3) == "Anywhere"))) c++ }
+        END { print c+0 }'
+}
+
 close_firewall() {
     # 只回收自己添加的规则，且使用当时记录的后端；旧安装没有登记的规则保留。
+    # 返回 0 = 指定端口的登记规则已全部回收（或本来就不存在）；
+    # 非 0 = 有规则未回收，未回收的记录保留在 firewall.list 里，下次还会再试（F6/F14）。
     local port="$1" saved_port backend proto tmp
-    local reload_firewalld=0 save_ipt=0 rc
+    local reload_firewalld=0 save_ipt=0 failed=0 rc
+    local removed_ipt="" _svrc
     [ -f "$FIREWALL_FILE" ] || return 0
     mkdir -p "$CONF_DIR" || return 1
     tmp="$(mktemp "$CONF_DIR/.firewall.XXXXXX")" || return 1
@@ -661,7 +931,22 @@ close_firewall() {
         case "$backend" in
             ufw)
                 if command -v ufw >/dev/null 2>&1; then
-                    ufw --force delete allow "$port/$proto" >/dev/null 2>&1 || rc=1
+                    # F14：先查 ufw status——这条 ALLOW 根本不存在就是已清理干净，
+                    # 直接丢弃记录；只有删除命令本身失败才算失败。
+                    # F17：再用 status numbered 核对条数，多条相同规则时含糊不清，
+                    # 留给用户手动处理并保留记录。
+                    if ufw_rule_present "$port" "$proto"; then
+                        local _n=""
+                        if ! _n="$(ufw_allow_count "$port" "$proto")"; then
+                            say_warn "无法核对 ufw 规则（ufw status numbered 读不到），$port/$proto 的记录已保留，请手动处理"
+                            rc=1
+                        elif [ "$_n" -gt 1 ]; then
+                            say_warn "ufw 里有 $_n 条 $port/$proto 的放行规则，分不清哪条是本脚本加的，请手动处理（ufw status numbered），记录已保留"
+                            rc=1
+                        elif ! ufw --force delete allow "$port/$proto" >/dev/null 2>&1; then
+                            rc=1
+                        fi
+                    fi
                 else
                     rc=1
                 fi
@@ -681,13 +966,25 @@ close_firewall() {
                 ;;
             iptables)
                 if command -v iptables >/dev/null 2>&1; then
-                    if iptables -w 5 -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+                    # F17：先按带备注的规则删（本次改动后新加的规则都有 zhuanfa-<port> 备注）；
+                    # 删不掉再按规格删旧规则（无备注），并警告。
+                    if iptables -w 5 -C INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
+                        if iptables -w 5 -D INPUT -p "$proto" --dport "$port" -m comment --comment "zhuanfa-$port" -j ACCEPT >/dev/null 2>&1; then
+                            save_ipt=1
+                            removed_ipt="$removed_ipt $port|iptables|$proto"
+                        else
+                            rc=1
+                        fi
+                    elif iptables -w 5 -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+                        say_warn "$port/$proto 有一条无备注的旧 iptables 规则，已按规格删除（无法确认是不是本脚本加的）"
                         if iptables -w 5 -D INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
                             save_ipt=1
+                            removed_ipt="$removed_ipt $port|iptables|$proto"
                         else
                             rc=1
                         fi
                     fi
+                    # 两条 -C 都不中 = 规则已被人手动删掉，算已清理
                 else
                     rc=1
                 fi
@@ -699,39 +996,63 @@ close_firewall() {
         if [ "$rc" -ne 0 ]; then
             say_warn "未能回收 $backend 的 $port/$proto 放行规则，请手动检查"
             printf '%s|%s|%s\n' "$saved_port" "$backend" "$proto" >> "$tmp"
+            failed=1
         fi
     done < "$FIREWALL_FILE"
-    mv -f "$tmp" "$FIREWALL_FILE" || { rm -f "$tmp"; return 1; }
+    # F14：firewalld 改了永久配置要先 reload 成功再落盘新表；reload 失败则
+    # 不动旧表（记录保留，下次再试），直接返回失败。
     if [ "$reload_firewalld" -eq 1 ]; then
-        firewall-cmd --reload >/dev/null 2>&1 || true
+        if ! firewall-cmd --reload >/dev/null 2>&1; then
+            say_err "firewalld 重载失败，$port 的防火墙记录已保留；请手动运行：firewall-cmd --reload"
+            rm -f "$tmp"
+            return 1
+        fi
     fi
+    mv -f "$tmp" "$FIREWALL_FILE" || { rm -f "$tmp"; return 1; }
     if [ "$save_ipt" -eq 1 ]; then
-        save_firewall 0
+        # F15：存盘失败要警告并算本次回收未完成（存盘里的旧规则重启后会复活，
+        # 所以把本次删掉的登记加回去，下次还会再试）；返回 2 表示本来就没
+        # 有持久化服务，重启后规则自然消失，不算失败。
+        _svrc=0
+        save_firewall 0 || _svrc=$?
+        if [ "$_svrc" -eq 1 ]; then
+            say_warn "iptables 规则已删除但存盘失败，重启后 $port 的放行规则可能复活；记录已保留"
+            local _rp
+            for _rp in $removed_ipt; do printf '%s\n' "$_rp" >> "$FIREWALL_FILE"; done
+            failed=1
+        fi
     fi
-    return 0
+    return "$failed"
 }
 
 save_firewall() {
     # 把当前 iptables 规则存盘，重启后还在。
     # $1=1 允许按需安装 iptables-persistent；$1=0 只在已安装持久化服务时存盘（避免删规则/卸载时误装包）。
     # ufw / firewalld 自己会持久化，不要在它们启用时调用本函数。
+    # 返回值：0=已保存；1=保存失败；2=无持久化服务（Alpine 缺 init 脚本，或 Debian 未装
+    # netfilter-persistent 且不允许安装）。调用方按返回值警告（F15）。
     local allow_install="${1:-0}"
     if [ "$PKG_MGR" = "apk" ]; then
         if [ -f /etc/init.d/iptables ]; then
-            rc-update add iptables default >/dev/null 2>&1 || true
-            /etc/init.d/iptables save >/dev/null 2>&1 || true
+            rc-update add iptables default >/dev/null 2>&1 || return 1
+            /etc/init.d/iptables save >/dev/null 2>&1 || return 1
+            return 0
         fi
-        return 0
+        return 2
     fi
     if command -v netfilter-persistent >/dev/null 2>&1; then
-        netfilter-persistent save >/dev/null 2>&1 || true
-    elif [ "$allow_install" -eq 1 ] && [ "$PKG_MGR" = "apt-get" ] && command -v iptables-save >/dev/null 2>&1; then
-        DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=120 iptables-persistent >/dev/null 2>&1 || true
-        if command -v netfilter-persistent >/dev/null 2>&1; then
-            netfilter-persistent save >/dev/null 2>&1 || true
-        fi
+        netfilter-persistent save >/dev/null 2>&1 || return 1
+        return 0
     fi
-    return 0
+    if [ "$allow_install" -eq 1 ] && [ "$PKG_MGR" = "apt-get" ] && command -v iptables-save >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -o DPkg::Lock::Timeout=120 iptables-persistent >/dev/null 2>&1 || return 1
+        if command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || return 1
+            return 0
+        fi
+        return 1
+    fi
+    return 2
 }
 
 get_public_ip() {
@@ -759,12 +1080,15 @@ get_public_ip() {
 # 比如：21933 47893 32718 38244、21933,47893、20000-50000、21933,47893,20000-20010
 # 输出规范形式：按起始端口排序，单个端口只写数字，范围写 N-M，逗号分隔。
 # 用法：parse_hop_spec "输入" 输出变量名
+# 注意：bash 的 local 是动态作用域。parse_hop_spec 内部若用与调用方同名的
+# local 变量（如都叫 spec），printf -v 写输出时会写到函数自己的局部变量，
+# 调用方拿不到规范值。所以内部变量名一律加 _hop_ 前缀，不与调用方重名。
 parse_hop_spec() {
-    local spec="${1:-}" _out_var="$2"
-    [ -n "$spec" ] || return 1
+    local _hop_in="${1:-}" _hop_out_var="$2"
+    [ -n "$_hop_in" ] || return 1
     local -a starts=() ends=()
     local norm tok s e i _rs _re
-    norm="$(printf '%s' "$spec" | tr ',' ' ')"
+    norm="$(printf '%s' "$_hop_in" | tr ',' ' ')"
     local -a toks
     read -ra toks <<< "$norm"
     [ "${#toks[@]}" -gt 0 ] || return 1
@@ -805,16 +1129,16 @@ parse_hop_spec() {
             fi
         done
     done
-    local _canon="" idx
+    local _hop_canon="" idx
     for idx in "${order[@]}"; do
         s="${starts[$idx]}"; e="${ends[$idx]}"
         if [ "$s" = "$e" ]; then
-            _canon="${_canon:+$_canon,}$s"
+            _hop_canon="${_hop_canon:+$_hop_canon,}$s"
         else
-            _canon="${_canon:+$_canon,}$s-$e"
+            _hop_canon="${_hop_canon:+$_hop_canon,}$s-$e"
         fi
     done
-    printf -v "$_out_var" '%s' "$_canon"
+    printf -v "$_hop_out_var" '%s' "$_hop_canon"
 }
 
 # 把规范形式的跳跃规格展开成 "起始 结束" 列表，一行一项，供其他函数循环用。
@@ -826,11 +1150,17 @@ hop_spec_items() {
     local IFS=','
     local -a toks
     read -ra toks <<< "$spec"
-    local tok s e
+    [ "${#toks[@]}" -gt 0 ] || return 1
+    local tok s e _rs _re
     for tok in "${toks[@]}"; do
         if [[ "$tok" =~ ^([0-9]{1,5})-([0-9]{1,5})$ ]]; then
-            s=$((10#${BASH_REMATCH[1]})); e=$((10#${BASH_REMATCH[2]}))
+            # 立刻存下来：后面调 is_port 会覆盖 BASH_REMATCH
+            _rs="${BASH_REMATCH[1]}"; _re="${BASH_REMATCH[2]}"
+            is_port "$_rs" && is_port "$_re" || return 1
+            s=$((10#$_rs)); e=$((10#$_re))
+            [ "$s" -le "$e" ] || return 1
         elif [[ "$tok" =~ ^[0-9]{1,5}$ ]]; then
+            is_port "$tok" || return 1
             s=$((10#$tok)); e="$s"
         else
             return 1
@@ -841,35 +1171,59 @@ hop_spec_items() {
 
 # 规格里有没有别的程序在用 UDP？有就逐行打出来（realm 自己的不算）
 hop_spec_udp_busy() {
-    local spec="${1:-}" s e
+    local spec="${1:-}" s e _items
+    # 解析失败要报错返回 1，不能把“解析失败”当成“无占用”
+    _items="$(hop_spec_items "$spec")" || { say_err "跳跃端口不合法：$spec"; return 1; }
     while read -r s e; do
         hop_udp_busy "$s" "$e"
-    done < <(hop_spec_items "$spec")
+    done <<< "$_items"
 }
 
 # 查某个监听端口开了哪些跳跃端口，输出规范形式（如 21933,47893,32718,38244 或 20000-50000），没开就什么都不输出
 get_hop() {
     [ -f "$HOP_FILE" ] || return 0
     local p="$1" _p s e out=""
+    local -a starts=() ends=()
     while IFS='|' read -r _p s e || [ -n "${_p:-}" ]; do
         [ "$_p" = "$p" ] || continue
         is_port "$s" && is_port "$e" || continue
+        # 损坏的行（s>e）直接跳过，不输出
+        [ "$((10#$s))" -le "$((10#$e))" ] || continue
+        starts+=("$((10#$s))")
+        ends+=("$((10#$e))")
+    done < "$HOP_FILE"
+    # 按起始端口排序输出，与 parse_hop_spec 的规范形式一致
+    local -a order=()
+    local i j tmp n=${#starts[@]}
+    for i in "${!starts[@]}"; do order+=("$i"); done
+    for ((i=0; i<n; i++)); do
+        for ((j=i+1; j<n; j++)); do
+            if [ "${starts[${order[$j]}]}" -lt "${starts[${order[$i]}]}" ]; then
+                tmp="${order[$i]}"; order[$i]="${order[$j]}"; order[$j]="$tmp"
+            fi
+        done
+    done
+    local idx
+    for idx in "${order[@]}"; do
+        s="${starts[$idx]}"; e="${ends[$idx]}"
         if [ "$s" = "$e" ]; then
             out="${out:+$out,}$s"
         else
             out="${out:+$out,}$s-$e"
         fi
-    done < "$HOP_FILE"
+    done
     [ -n "$out" ] && printf '%s\n' "$out"
 }
 
 # 跳跃规格会不会跟别的规则打架？会就报错说明原因并返回 0
 # $1=这条规则自己的监听端口（自己不算冲突），$2=跳跃规格（规范形式）
 hop_conflict() {
-    local own="$1" spec="$2" s e
+    local own="$1" spec="$2" s e _items
+    # 解析失败要报错返回 1，不能把“解析失败”当成“无冲突”
+    _items="$(hop_spec_items "$spec")" || { say_err "跳跃端口不合法：$spec"; return 1; }
     while read -r s e; do
         hop_item_conflict "$own" "$s" "$e" && return 0
-    done < <(hop_spec_items "$spec")
+    done <<< "$_items"
     return 1
 }
 
@@ -877,6 +1231,12 @@ hop_conflict() {
 # $1=这条规则自己的监听端口，$2/$3=起止端口；冲突返回 0
 hop_item_conflict() {
     local own="$1" s="$2" e="$3" p a b disp adisp
+    # 跳跃端口里不能包含本规则自己的中转端口，否则 UDP 会被导回自己
+    if is_port "$own" && is_port "$s" && is_port "$e" && [ "$s" -le "$own" ] && [ "$own" -le "$e" ]; then
+        if [ "$s" = "$e" ]; then disp="$s"; else disp="$s-$e"; fi
+        say_err "跳跃端口 $disp 里包含本规则自己的中转端口 $own，换个端口吧"
+        return 0
+    fi
     if [ "$s" = "$e" ]; then disp="$s"; else disp="$s-$e"; fi
     if [ -f "$RULES_FILE" ]; then
         while IFS='|' read -r p _ || [ -n "${p:-}" ]; do
@@ -911,7 +1271,9 @@ port_in_other_hop() {
         is_port "$p" && is_port "$a" && is_port "$b" || continue
         [ "$p" = "$port" ] && continue
         if [ "$port" -ge "$a" ] && [ "$port" -le "$b" ]; then
-            say_err "端口 $port 在端口 $p 的跳跃端口段 $a-$b 里面，UDP 会被导走，换个端口吧"
+            local adisp
+            if [ "$a" = "$b" ]; then adisp="$a"; else adisp="$a-$b"; fi
+            say_err "端口 $port 在端口 $p 的跳跃端口 $adisp 里面，UDP 会被导走，换个端口吧"
             return 0
         fi
     done < "$HOP_FILE"
@@ -950,11 +1312,7 @@ ensure_iptables() {
     if [ "$PKG_MGR" = "apt-get" ]; then
         apt_install_retry iptables || return 1
     elif [ "$PKG_MGR" = "apk" ]; then
-        if ! apk add --no-cache iptables >"$CURL_LOG" 2>&1; then
-            say_err "iptables 安装失败，最后几行日志："
-            tail -n 5 "$CURL_LOG" 2>/dev/null | sed 's/^/  /'
-            return 1
-        fi
+        apk_install_retry iptables || return 1
     fi
     command -v iptables >/dev/null 2>&1 && return 0
     say_err "iptables 安装失败，请手动安装后重试"
@@ -981,7 +1339,7 @@ write_hop_script() {
     {
         echo '#!/bin/sh'
         echo '# 由 zhuanfa 脚本根据 hop.list 自动生成，不用手改'
-        echo 'command -v iptables >/dev/null 2>&1 || exit 0'
+        echo 'command -v iptables >/dev/null 2>&1 || { echo "zhuanfa: 未找到 iptables，端口跳跃未生效" >&2; exit 0; }'
         echo 'while iptables -w 5 -t nat -D PREROUTING -p udp -m addrtype --dst-type LOCAL -j ZHUANFA_HOP 2>/dev/null; do :; done'
         echo 'iptables -w 5 -t nat -F ZHUANFA_HOP 2>/dev/null || true'
         echo 'iptables -w 5 -t nat -X ZHUANFA_HOP 2>/dev/null || true'
@@ -1018,19 +1376,31 @@ ensure_hop_hook() {
 # 设置 / 关闭某个监听端口的端口跳跃：set_hop 端口 "规格"（第二个参数留空 = 关闭）
 # 规格是规范形式：单个端口、端口段、或逗号分隔的混写，如 21933,47893,20000-20010
 set_hop() {
-    local port="$1" spec="${2:-}" tmp backup="" had_hop_file=0
-    if [ -n "$spec" ]; then
-        parse_hop_spec "$spec" spec || { say_err "跳跃端口不合法：$spec"; return 1; }
+    # 坑：parse_hop_spec 内部用 local 变量接收入参与输出变量名；若调用方变量与
+    # 其内部 local 同名（如都叫 spec），bash 动态作用域下 printf -v 会写到函数
+    # 自己的局部变量，调用方拿不到规范值。所以这里用 _hop_spec，不与之重名。
+    local port="$1" _hop_spec="${2:-}" tmp backup="" had_hop_file=0
+    if [ -n "$_hop_spec" ]; then
+        parse_hop_spec "$_hop_spec" _hop_spec || { say_err "跳跃端口不合法：$_hop_spec"; return 1; }
         ensure_iptables || return 1
     elif [ -z "$(get_hop "$port")" ]; then
         # 这条本来就没开跳跃。但前面 firewall-cmd --reload 之类的操作可能把
         # nat 表冲掉了，别的规则的跳跃也跟着没了，所以顺手重铺一遍
+        # F28：hop.sh 缺失但 hop.list 非空时，先生成 hop.sh 再跑
+        if [ ! -f "$HOP_SCRIPT" ] && [ -s "$HOP_FILE" ]; then
+            if ! write_hop_script; then
+                say_err "端口跳跃脚本生成失败"
+                ensure_hop_hook
+                return 1
+            fi
+        fi
         if [ -f "$HOP_SCRIPT" ]; then
             if ! run_hop_script; then
                 say_warn "端口跳跃规则重铺失败，可以手动跑：sh $HOP_SCRIPT"
                 [ -s "$CURL_LOG" ] && tail -n 3 "$CURL_LOG" | sed 's/^/  /'
             fi
         fi
+        ensure_hop_hook
         return 0
     fi
     mkdir -p "$CONF_DIR" || return 1
@@ -1041,37 +1411,62 @@ set_hop() {
     fi
     tmp="$(mktemp "$CONF_DIR/.hop.XXXXXX")" || { rm -f "$backup"; return 1; }
     if [ "$had_hop_file" -eq 1 ]; then
-        awk -F'|' -v p="$port" '$1 != p' "$HOP_FILE" > "$tmp"
+        if ! awk -F'|' -v p="$port" '$1 != p' "$HOP_FILE" > "$tmp"; then
+            rm -f "$tmp" "$backup"
+            say_err "写入跳跃配置失败"
+            return 1
+        fi
     fi
-    if [ -n "$spec" ]; then
+    if [ -n "$_hop_spec" ]; then
         local s e
         while read -r s e; do
-            printf '%s|%s|%s\n' "$port" "$s" "$e" >> "$tmp"
-        done < <(hop_spec_items "$spec")
+            printf '%s|%s|%s\n' "$port" "$s" "$e" >> "$tmp" || { rm -f "$tmp" "$backup"; say_err "写入跳跃配置失败"; return 1; }
+        done < <(hop_spec_items "$_hop_spec")
+        # 非空 spec 必须产出至少一行，否则不要静默生成空 hop.sh
+        local _hop_lines
+        _hop_lines="$(awk -F'|' -v p="$port" '$1 == p { c++ } END { print c+0 }' "$tmp")"
+        if [ "$_hop_lines" -eq 0 ]; then
+            rm -f "$tmp" "$backup"
+            say_err "跳跃端口不合法或为空，未生成跳跃配置"
+            return 1
+        fi
     fi
-    if ! mv -f "$tmp" "$HOP_FILE"; then
+    # 用 cp 而不用 mv：失败时 $tmp 还在，spec 为空的回滚要把它移回 hop.list
+    if ! cp -f "$tmp" "$HOP_FILE"; then
         rm -f "$tmp" "$backup"
+        say_err "写入跳跃配置失败"
         return 1
     fi
     if ! write_hop_script || ! run_hop_script; then
         local err_tail=""
         [ -s "$CURL_LOG" ] && err_tail="$(tail -n 3 "$CURL_LOG")"
-        # 回滚 hop.list 和 hop.sh，避免列表显示与实际 iptables 不一致或破坏已有跳跃规则
-        if [ "$had_hop_file" -eq 1 ]; then
-            cp -p "$backup" "$HOP_FILE" 2>/dev/null || true
+        # 回滚目标按 spec 区分：非空恢复 $backup；为空则回滚到“已去掉该端口
+        # 所有行”的新文件，即 $tmp 内容（失败时不要删 $tmp，把它移回）
+        if [ -n "$_hop_spec" ]; then
+            if [ "$had_hop_file" -eq 1 ]; then
+                cp -p "$backup" "$HOP_FILE" 2>/dev/null || true
+            else
+                rm -f "$HOP_FILE"
+            fi
+            rm -f "$tmp"
         else
-            rm -f "$HOP_FILE"
+            mv -f "$tmp" "$HOP_FILE" 2>/dev/null || true
         fi
         rm -f "$backup"
+        # 重试一次回滚后的 hop.sh，仍失败也报错返回 1（不打印成功）
         write_hop_script >/dev/null 2>&1 && run_hop_script >/dev/null 2>&1 || true
-        say_err "端口跳跃的 iptables 规则未生效，已恢复原有跳跃配置"
+        if [ -n "$_hop_spec" ]; then
+            say_err "端口跳跃的 iptables 规则未生效，已恢复原有跳跃配置"
+        else
+            say_err "端口跳跃的 iptables 规则未生效，删除后的跳跃配置已保留，请手动跑：sh $HOP_SCRIPT"
+        fi
         if [ -n "$err_tail" ]; then
             printf '%s\n' "$err_tail" | sed 's/^/  /' >&2
         fi
         return 1
     fi
-    rm -f "$backup"
-    [ -n "$spec" ] && ensure_hop_hook
+    rm -f "$tmp" "$backup"
+    ensure_hop_hook
     return 0
 }
 
@@ -1087,13 +1482,22 @@ need_installed() {
 list_rules() {
     echo ""
     say_info "========== 当前转发规则 =========="
-    if ! has_rules; then
+    local i=0 valid=0 warned=0 lport raddr rport note hop
+    if [ ! -f "$RULES_FILE" ]; then
         say_info "还没有任何规则，选菜单 2 添加第一条吧"
         return 1
     fi
-    local i=0 lport raddr rport note hop
     while IFS='|' read -r lport raddr rport note || [ -n "${lport:-}" ]; do
-        is_valid_rule_fields "${lport:-}" "${raddr:-}" "${rport:-}" || continue
+        if ! is_valid_rule_fields "${lport:-}" "${raddr:-}" "${rport:-}"; then
+            # 空行与注释行不算；其余非法行只警告一次（不逐行刷屏）
+            case "${lport:-}" in ''|\#*) continue ;; esac
+            if [ "$warned" -eq 0 ]; then
+                warned=1
+                say_warn "规则文件里有非法行，已跳过：$RULES_FILE"
+            fi
+            continue
+        fi
+        valid=1
         i=$((i + 1))
         printf "  [%d] 中转端口 %s  →  落地机 %s" "$i" "$lport" "$(fmt_remote "$raddr" "$rport")"
         [ -n "${note:-}" ] && printf " （%s）" "$note"
@@ -1101,6 +1505,10 @@ list_rules() {
         [ -n "$hop" ] && printf "  [端口跳跃 UDP %s]" "$hop"
         echo ""
     done < "$RULES_FILE"
+    if [ "$valid" -eq 0 ]; then
+        say_info "还没有任何规则，选菜单 2 添加第一条吧"
+        return 1
+    fi
     say_info "共 $i 条规则（TCP 和 UDP 都转）"
     return 0
 }
@@ -1161,6 +1569,7 @@ change_rules() {
     tmp="$(mktemp "$CONF_DIR/.rules.tmp.XXXXXX")" || { rm -f "$backup"; return 1; }
     if ! awk -F'|' -v p="$port" '$1 != p' "$RULES_FILE" > "$tmp"; then
         rm -f "$tmp" "$backup"
+        say_err "写入规则文件失败（$RULES_FILE），请检查磁盘与文件权限"
         return 1
     fi
     if [ "$action" = "add" ]; then
@@ -1181,12 +1590,15 @@ change_rules() {
     else
         if gen_config; then
             if has_rules; then
-                if service_restart && sleep 1 && service_is_active; then
+                if wait_service_active; then
                     rm -f "$backup"
                     return 0
                 fi
             else
-                if service_stop; then
+                # F13：删最后一条规则时，service_stop 失败也不直接回滚，
+                # 只要服务确实停了（! service_is_active）就算成功。
+                service_stop >/dev/null 2>&1 || true
+                if ! service_is_active; then
                     rm -f "$backup"
                     return 0
                 fi
@@ -1194,7 +1606,10 @@ change_rules() {
         fi
     fi
     say_warn "应用新规则失败，正在恢复原规则"
-    cp -p "$backup" "$RULES_FILE" || { say_err "恢复原规则文件失败：$RULES_FILE"; rm -f "$backup"; return 1; }
+    if ! cp -p "$backup" "$RULES_FILE"; then
+        say_err "恢复原规则文件失败：$RULES_FILE（备份保存在 $backup）"
+        return 1
+    fi
     rm -f "$backup"
     gen_config || { say_err "恢复原配置文件失败：$CONF_FILE"; return 1; }
     if has_rules; then
@@ -1210,7 +1625,10 @@ probe_tcp_target() {
     if command -v timeout >/dev/null 2>&1; then
         timeout 5 bash -c ': >"/dev/tcp/$1/$2"' _ "$addr" "$port" 2>/dev/null
     else
-        bash -c ': >"/dev/tcp/$1/$2"' _ "$addr" "$port" 2>/dev/null
+        # F37：无 timeout 命令时不对丢包目标做无超时探测（/dev/tcp 可挂约 2 分钟），
+        # 直接跳过探测并提示（装 coreutils 可恢复，见 install_deps）。
+        say_warn "系统里没有 timeout 命令，跳过目标连通性探测（安装 coreutils 后恢复）"
+        return 0
     fi
 }
 
@@ -1396,12 +1814,18 @@ add_rule() {
         echo ""
         say_info "---------- 客户端怎么改 ----------"
         echo " 原来节点里的服务器地址换成本机的："
-        if [[ "$hop_range" == *","* ]]; then
-            echo "   Hysteria2 官方客户端：在端口跳跃（ports）里填 ${hop_range}，服务器写 ${pubip:-这台机器的IP}"
-            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: [${hop_range}]"
-        else
+        if [[ "$hop_range" =~ ^[0-9]+$ ]]; then
+            # 单个端口：直接写进 hy2 链接的端口位；Clash 的 ports 是字符串，要加引号
             echo "   hy2:// 链接 / Hysteria2 官方客户端：服务器写 ${pubip:-这台机器的IP}:${hop_range}"
-            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: ${hop_range}"
+            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: '${hop_range}'"
+        elif [[ "$hop_range" == *","* ]]; then
+            # 含逗号的混写/多离散端口：Clash 的 ports 是字符串（不是列表），要加引号
+            echo "   Hysteria2 官方客户端：在端口跳跃（ports）里填 ${hop_range}，服务器写 ${pubip:-这台机器的IP}"
+            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: '${hop_range}'"
+        else
+            # 单一段范围：ports 填范围字符串，不写 hy2://IP:范围（非法）
+            echo "   Hysteria2 官方客户端：在端口跳跃（ports）里填 ${hop_range}，服务器写 ${pubip:-这台机器的IP}"
+            echo "   Clash Meta（mihomo）：server 写 ${pubip:-这台机器的IP}，port 写 ${lport}，再加一行 ports: '${hop_range}'"
         fi
         echo " 密码、SNI（域名）、证书设置这些都照旧，不要改"
         echo " 不想跳跃也行：端口直接填 ${lport}"
@@ -1438,7 +1862,7 @@ del_rule() {
         local choice=""
         ask "请输入要删除的规则序号（按上面 [数字] 填）" "" choice || return 1
         choice="$(printf '%s' "$choice" | tr -d '[:space:]')"
-        [[ "$choice" =~ ^[1-9][0-9]*$ ]] || { say_err "请输入正整数序号"; return 1; }
+        [[ "$choice" =~ ^[1-9][0-9]{0,4}$ ]] || { say_err "请输入正整数序号"; return 1; }
         # 与 list_rules 共用同一校验逻辑，保证序号与规则严格一致
         local idx=0 _p _a _rp _n
         while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
@@ -1456,26 +1880,71 @@ del_rule() {
         is_port "$lport" || { say_err "LISTEN_PORT 不合法：$lport"; return 1; }
     fi
     rule_exists "$lport" || { say_err "端口 $lport 没有对应的规则"; return 1; }
-    local had_hop=""
+    local had_hop="" fw_failed=0
     had_hop="$(get_hop "$lport")"
     change_rules del "$lport" || return 1
-    close_firewall "$lport"  # 回收这条规则放行的防火墙端口（仅 iptables 改动时会存盘）
+    # F14：防火墙回收失败时不打印成功语；但跳跃清理仍要继续（规则已删，
+    # 跳跃还指着这个端口，不清会留一条死 redirect），最后统一返回失败。
+    if ! close_firewall "$lport"; then  # 回收这条规则放行的防火墙端口（仅 iptables 改动时会存盘）
+        say_warn "端口 $lport 的防火墙规则未完全回收，上面有手动清理提示；防火墙记录已保留"
+        fw_failed=1
+    fi
     # 放在防火墙操作之后：firewall-cmd --reload 可能冲掉 nat 表，这里删完顺便把剩下的跳跃重铺
-    set_hop "$lport" "" || say_warn "端口 $lport 的跳跃规则没删干净，可以手动跑：sh $HOP_SCRIPT"
-    [ -n "$had_hop" ] && save_firewall 0
+    if ! set_hop "$lport" ""; then
+        say_warn "端口 $lport 的跳跃规则没删干净，可以手动跑：sh $HOP_SCRIPT"
+        return 1
+    fi
+    # F15：跳跃存盘失败要警告（重启后跳跃可能复活）；无持久化服务（返回 2）不算失败
+    if [ -n "$had_hop" ]; then
+        local _svrc=0
+        save_firewall 0 || _svrc=$?
+        if [ "$_svrc" -eq 1 ]; then
+            say_warn "iptables 跳跃规则存盘失败，重启后 $lport 的跳跃可能复活"
+            fw_failed=1
+        fi
+    fi
+    if [ "$fw_failed" -ne 0 ]; then
+        return 1
+    fi
     say_ok "已删除端口 $lport 的规则"
 }
 
 do_restart() {
     need_installed || return 1
+    ensure_hop_hook
     if ! has_rules; then
         say_warn "还没有转发规则，不需要启动服务；请先选菜单 2 添加规则"
         return 1
     fi
-    gen_config || { say_err "生成配置文件失败"; return 1; }
-    if service_restart && sleep 1 && service_is_active; then
+    # F18：走 change_rules 式流程——先备份 rules.list + config.json，
+    # 失败恢复旧配置并重启；端口校验复用 apply_and_verify（重启 + 3 次轮询 + 端口监听）。
+    local backup conf_backup="" failed=0
+    backup="$(mktemp "$CONF_DIR/.rules.bak.XXXXXX")" || return 1
+    cp -p "$RULES_FILE" "$backup" || { rm -f "$backup"; say_err "备份规则文件失败"; return 1; }
+    if [ -f "$CONF_FILE" ]; then
+        conf_backup="$(mktemp "$CONF_DIR/.config.bak.XXXXXX")" || { rm -f "$backup"; return 1; }
+        cp -p "$CONF_FILE" "$conf_backup" || { rm -f "$backup" "$conf_backup"; say_err "备份配置文件失败"; return 1; }
+    fi
+    local lport raddr rport note
+    while IFS='|' read -r lport raddr rport note || [ -n "${lport:-}" ]; do
+        is_valid_rule_fields "${lport:-}" "${raddr:-}" "${rport:-}" || continue
+        apply_and_verify "$lport" || { failed=1; break; }
+    done < "$RULES_FILE"
+    if [ "$failed" -eq 0 ]; then
+        rm -f "$backup" "$conf_backup"
         say_ok "服务已重启并正常运行"
         return 0
+    fi
+    say_warn "重启失败，正在恢复原配置"
+    cp -p "$backup" "$RULES_FILE" || { say_err "恢复原规则文件失败：$RULES_FILE"; rm -f "$backup" "$conf_backup"; return 1; }
+    if [ -n "$conf_backup" ]; then
+        cp -p "$conf_backup" "$CONF_FILE" || { say_err "恢复原配置文件失败：$CONF_FILE"; rm -f "$backup" "$conf_backup"; return 1; }
+    fi
+    rm -f "$backup" "$conf_backup"
+    if has_rules; then
+        service_restart >/dev/null 2>&1 || say_err "原配置也未能重新启动，请检查服务状态"
+    else
+        service_stop >/dev/null 2>&1 || true
     fi
     say_err "重启失败，用菜单 6 看看状态"
     return 1
@@ -1498,36 +1967,103 @@ restore_old_bin() {
     return 1
 }
 
+# 恢复升级前的全部备份（$1=old_bin $2=old_conf $3=old_svc $4=old_rules）。
+# 每项恢复成功就删掉自己的备份；恢复失败的备份保留在原地（报错里已写明路径），
+# 并从清理登记表里注销，免得 EXIT 时把它清掉。恢复后重启服务并校验 service_is_active。
+restore_install_state() {
+    local _rb_bin="${1:-}" _rb_conf="${2:-}" _rb_svc="${3:-}" _rb_rules="${4:-}" _rc=0 _svc_file="$SYSTEMD_UNIT"
+    [ "$INIT_SYSTEM" = "openrc" ] && _svc_file="$OPENRC_INIT"
+    if [ -n "$_rb_bin" ] && [ -f "$_rb_bin" ]; then
+        if restore_old_bin "$_rb_bin"; then
+            rm -f "$_rb_bin"
+        else
+            _rc=1
+        fi
+        unregister_cleanup "$_rb_bin"
+    fi
+    if [ -n "$_rb_conf" ] && [ -f "$_rb_conf" ]; then
+        if cp -p "$_rb_conf" "$CONF_FILE" 2>/dev/null; then
+            rm -f "$_rb_conf"
+        else
+            say_err "恢复配置文件失败：$CONF_FILE（备份保存在 $_rb_conf）"
+            _rc=1
+        fi
+        unregister_cleanup "$_rb_conf"
+    fi
+    if [ -n "$_rb_svc" ] && [ -f "$_rb_svc" ]; then
+        if cp -p "$_rb_svc" "$_svc_file" 2>/dev/null; then
+            rm -f "$_rb_svc"
+            [ "$INIT_SYSTEM" = "systemd" ] && systemctl daemon-reload >/dev/null 2>&1 || true
+        else
+            say_err "恢复服务文件失败：$_svc_file（备份保存在 $_rb_svc）"
+            _rc=1
+        fi
+        unregister_cleanup "$_rb_svc"
+    fi
+    if [ -n "$_rb_rules" ] && [ -f "$_rb_rules" ]; then
+        if cp -p "$_rb_rules" "$RULES_FILE" 2>/dev/null; then
+            rm -f "$_rb_rules"
+        else
+            say_err "恢复规则文件失败：$RULES_FILE（备份保存在 $_rb_rules）"
+            _rc=1
+        fi
+        unregister_cleanup "$_rb_rules"
+    fi
+    if has_rules; then
+        service_is_active || service_restart >/dev/null 2>&1 || true
+        service_is_active || { say_err "恢复后服务仍未运行，请检查服务状态"; _rc=1; }
+    else
+        service_stop >/dev/null 2>&1 || true
+    fi
+    return "$_rc"
+}
+
 do_install() {
     say_step "开始安装 realm"
     need_root
     detect_os
     install_deps || return 1
-    local old_bin=""
+    # F5：升级回滚要恢复的不只是二进制，配置文件、服务文件、规则清单一起备份，
+    # 任一步失败全部恢复后再重启校验。
+    local old_bin="" old_conf="" old_svc="" old_rules="" svc_file="$SYSTEMD_UNIT"
+    [ "$INIT_SYSTEM" = "openrc" ] && svc_file="$OPENRC_INIT"
     if [ -x "$BIN_PATH" ]; then
         old_bin="$(mktemp)" || return 1
         cp -p "$BIN_PATH" "$old_bin" || { rm -f "$old_bin"; return 1; }
+        register_cleanup "$old_bin"
+    fi
+    if [ -f "$CONF_FILE" ]; then
+        old_conf="$(mktemp)" || return 1
+        cp -p "$CONF_FILE" "$old_conf" || { rm -f "$old_conf"; return 1; }
+        register_cleanup "$old_conf"
+    fi
+    if [ -f "$svc_file" ]; then
+        old_svc="$(mktemp)" || return 1
+        cp -p "$svc_file" "$old_svc" || { rm -f "$old_svc"; return 1; }
+        register_cleanup "$old_svc"
+    fi
+    if [ -f "$RULES_FILE" ]; then
+        old_rules="$(mktemp)" || return 1
+        cp -p "$RULES_FILE" "$old_rules" || { rm -f "$old_rules"; return 1; }
+        register_cleanup "$old_rules"
     fi
     if ! install_realm_bin; then
-        rm -f "$old_bin"
+        # F8：先恢复旧二进制（install_realm_bin 可能已把坏的新版写进去了），再删备份
+        restore_install_state "$old_bin" "$old_conf" "$old_svc" "$old_rules"
         return 1
     fi
     if ! write_service || ! ensure_rules_file || ! gen_config; then
-        if ! restore_old_bin "$old_bin"; then
-            old_bin=""
-        fi
-        rm -f "$old_bin"
+        restore_install_state "$old_bin" "$old_conf" "$old_svc" "$old_rules"
         return 1
     fi
+    # 有 hop.list 即按它生成 hop.sh，无则生成空脚本（开机不阻塞）
+    write_hop_script || say_warn "端口跳跃脚本生成失败，请手动检查"
     if has_rules; then
         say_info "正在启动服务…"
-        if service_restart && sleep 1 && service_is_active; then
+        if wait_service_active; then
             say_ok "realm 服务运行中，开机自启已设置"
         else
-            if ! restore_old_bin "$old_bin"; then
-                old_bin=""
-            fi
-            rm -f "$old_bin"
+            restore_install_state "$old_bin" "$old_conf" "$old_svc" "$old_rules"
             say_err "服务未能启动，安装未完成；请用菜单 6 检查状态"
             return 1
         fi
@@ -1535,7 +2071,7 @@ do_install() {
         service_stop >/dev/null 2>&1 || true
         say_info "还没有转发规则；添加第一条规则后会启动服务"
     fi
-    rm -f "$old_bin"
+    rm -f "$old_bin" "$old_conf" "$old_svc" "$old_rules"
     install_shortcut
     echo ""
     say_ok "安装完成！以后在终端输入 zhuanfa 就能打开管理菜单"
@@ -1561,26 +2097,46 @@ install_shortcut() {
     fi
 }
 
+# 收集规则清单和防火墙登记表里的全部端口（去重前），写入 $1。
+# F33：先写临时文件再检查——收集失败必须返回 1，调用方不得继续删，
+# 否则 ports 为空/不全，防火墙规则漏关、随后 rm -rf 删登记变孤儿规则。
+collect_uninstall_ports() {
+    local out="$1" _p _a _rp _n
+    : > "$out" || return 1
+    if [ -f "$RULES_FILE" ]; then
+        while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
+            is_port "${_p:-}" && printf '%s\n' "$_p" >> "$out"
+        done < "$RULES_FILE" || return 1
+    fi
+    if [ -f "$FIREWALL_FILE" ]; then
+        awk -F'|' '$1 ~ /^[1-9][0-9]*$/ { print $1 }' "$FIREWALL_FILE" >> "$out" || return 1
+    fi
+    return 0
+}
+
 do_uninstall() {
     say_warn "即将删除：realm 程序、系统服务、全部转发规则和配置"
+    # F29：INIT_SYSTEM 为空时先检测，仍未知就报错退出，不继续删
+    # （默认走 systemd 分支会在 OpenRC 机器上删错地方）。
+    [ -n "$INIT_SYSTEM" ] || detect_os
+    if [ -z "$INIT_SYSTEM" ]; then
+        say_err "无法检测服务管理系统（systemd/OpenRC），已停止卸载，未删除任何内容"
+        return 1
+    fi
     # 非交互卸载时传 UNINSTALL_CONFIRM=yes 跳过确认；默认必须手动确认，防手滑
     if [ "${UNINSTALL_CONFIRM:-}" != "yes" ]; then
         ask_yes "确认卸载吗" "n" || { say_info "已取消"; return 1; }
     fi
     # 收集规则清单和防火墙登记表里的全部端口（去重），避免遗漏孤儿规则
-    local ports="" p had_hop=0 _p _a _rp _n
-    ports="$(
-        {
-            if [ -f "$RULES_FILE" ]; then
-                while IFS='|' read -r _p _a _rp _n || [ -n "${_p:-}" ]; do
-                    is_port "${_p:-}" && printf '%s\n' "$_p"
-                done < "$RULES_FILE"
-            fi
-            if [ -f "$FIREWALL_FILE" ]; then
-                awk -F'|' '$1 ~ /^[1-9][0-9]*$/ { print $1 }' "$FIREWALL_FILE"
-            fi
-        } | sort -u | tr '\n' ' '
-    )"
+    local ports="" p had_hop=0 ports_file=""
+    ports_file="$(mktemp "${TMPDIR:-/tmp}/zhuanfa-ports.XXXXXX")" || { say_err "创建临时文件失败"; return 1; }
+    if ! collect_uninstall_ports "$ports_file"; then
+        say_err "收集待清理端口失败，已停止卸载，未删除任何内容"
+        rm -f "$ports_file"
+        return 1
+    fi
+    ports="$(sort -u "$ports_file" | tr '\n' ' ')"
+    rm -f "$ports_file"
     service_stop >/dev/null 2>&1 || true
     if [ "$INIT_SYSTEM" = "openrc" ]; then
         rc-update del realm default >/dev/null 2>&1 || true
@@ -1590,17 +2146,53 @@ do_uninstall() {
         rm -f "$SYSTEMD_UNIT"
         systemctl daemon-reload >/dev/null 2>&1 || true
     fi
+    # F6：汇总每条端口的回收结果；失败的端口记下来，最后统一报错，
+    # 只有全部回收成功才删配置目录。
+    local fw_failed="" hop_failed=0
     for p in $ports; do
-        close_firewall "$p"
+        if ! close_firewall "$p"; then
+            fw_failed="$fw_failed $p"
+        fi
     done
     # 端口跳跃：清空清单再生成一遍 hop.sh，跑一下就把 ZHUANFA_HOP 链整条删掉了
     if [ -f "$HOP_SCRIPT" ] || [ -f "$HOP_FILE" ]; then
         had_hop=1
+        # 先备份清单：清理失败时能恢复清单再试，不丢清理依据
+        local hop_backup=""
+        if [ -f "$HOP_FILE" ]; then
+            hop_backup="$(mktemp "$CONF_DIR/.hop.bak.XXXXXX")" && cp -p "$HOP_FILE" "$hop_backup" || hop_backup=""
+        fi
         rm -f "$HOP_FILE"
-        write_hop_script && run_hop_script || true
+        if ! write_hop_script || ! run_hop_script; then
+            say_warn "端口跳跃清理失败（hop.sh 未能重铺），请手动跑：sh $HOP_SCRIPT"
+            [ -n "$hop_backup" ] && cp -p "$hop_backup" "$HOP_FILE" 2>/dev/null
+            hop_failed=1
+        fi
+        [ -n "$hop_backup" ] && rm -f "$hop_backup"
     fi
     # 只有清过跳跃规则时才顺手存盘（且不安装任何新包）
-    [ "$had_hop" -eq 1 ] && save_firewall 0
+    # F15：存盘失败要警告；无持久化服务（返回 2）不算失败
+    if [ "$had_hop" -eq 1 ]; then
+        local _svrc=0
+        save_firewall 0 || _svrc=$?
+        [ "$_svrc" -eq 1 ] && say_warn "iptables 跳跃规则存盘失败，重启后跳跃可能复活"
+    fi
+    # F6：有规则没回收干净时，不删 firewall.list——把整个配置目录改名保留，
+    # 明确报错列出未回收的端口和手动清理命令；只有全部回收成功才 rm -rf。
+    if [ -n "$fw_failed" ] || [ "$hop_failed" -ne 0 ]; then
+        local kept_dir
+        kept_dir="$(dirname "$CONF_DIR")/realm.uninstalled-$(date +%Y%m%d-%H%M%S)-$$"
+        say_err "卸载未完成：防火墙/跳跃规则没有回收干净，配置目录没有删除"
+        [ -n "$fw_failed" ] && say_err "未回收的端口：$fw_failed（登记见 firewall.list）"
+        [ "$hop_failed" -ne 0 ] && say_err "端口跳跃未清理干净，请手动跑：sh $HOP_SCRIPT"
+        say_err "手动清理防火墙示例：ufw delete allow 端口/tcp；firewall-cmd --permanent --remove-port=端口/tcp 后 firewall-cmd --reload；iptables -D INPUT -p tcp --dport 端口 -m comment --comment \"zhuanfa-端口\" -j ACCEPT（无备注的旧规则去掉 -m comment 一段）"
+        if mv -f "$CONF_DIR" "$kept_dir"; then
+            say_err "配置目录已保留在 $kept_dir，手动清理完再删除该目录"
+        else
+            say_err "保留配置目录失败，仍在 $CONF_DIR，请手动处理"
+        fi
+        return 1
+    fi
     rm -f "$BIN_PATH" "$SHORTCUT"
     rm -rf "$CONF_DIR"
     say_ok "卸载完成，干干净净"
@@ -1695,6 +2287,18 @@ main() {
     # 参数优先，其次环境变量 ACTION，都没有就进交互菜单。
     # 比如：bash install.sh install / ACTION=add LISTEN_PORT=... bash install.sh
     local action="${1:-${ACTION:-}}"
+    # F21：分发前拿并发锁（非阻塞，持有整个进程）。拿不到说明另一个会话在跑，
+    # 直接退出；锁文件建不出来时，只读的 list/status 不加锁继续，其他动作退出。
+    acquire_lock
+    local _lock_rc=$?
+    if [ "$_lock_rc" -eq 2 ]; then
+        exit 1
+    elif [ "$_lock_rc" -ne 0 ]; then
+        case "$action" in
+            list|status) say_warn "无法创建并发锁文件，本次不加锁继续（只读操作）" ;;
+            *) exit 1 ;;
+        esac
+    fi
     case "$action" in
         install)
             do_install

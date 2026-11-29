@@ -20,16 +20,30 @@ printf '#!/bin/sh\nexit 0\n' > "$BIN_PATH"
 chmod +x "$BIN_PATH"
 
 restart_ok=1
+service_running=0
 stop_calls=0
 restart_calls=0
 original_open_firewall="$(declare -f open_firewall)"
 original_close_firewall="$(declare -f close_firewall)"
 original_save_firewall="$(declare -f save_firewall)"
 original_run_hop_script="$(declare -f run_hop_script)"
+original_write_service="$(declare -f write_service)"
+original_install_realm_bin="$(declare -f install_realm_bin)"
+original_install_deps="$(declare -f install_deps)"
+original_ask_yes="$(declare -f ask_yes)"
+original_get_realm_version="$(declare -f get_realm_version)"
+original_download_realm="$(declare -f download_realm)"
+original_service_restart="$(declare -f service_restart)"
+original_service_stop="$(declare -f service_stop)"
+original_service_is_active="$(declare -f service_is_active)"
+original_detect_os="$(declare -f detect_os)"
 
-service_restart() { restart_calls=$((restart_calls + 1)); [ "$restart_ok" -eq 1 ]; }
-service_stop() { stop_calls=$((stop_calls + 1)); [ "$restart_ok" -eq 1 ]; }
-service_is_active() { [ "$restart_ok" -eq 1 ]; }
+# 服务 mock 改成有状态：restart_ok=1 时 restart 置 running=1、stop 置 running=0；
+# restart_ok=0 时两者都失败，running 不变。F13 的“stop 失败但服务已停即成功”
+# 只有在这种 mock 下才能与旧测试（stop 失败则删规则失败）同时成立。
+service_restart() { restart_calls=$((restart_calls + 1)); if [ "$restart_ok" -eq 1 ]; then service_running=1; return 0; fi; return 1; }
+service_stop() { stop_calls=$((stop_calls + 1)); if [ "$restart_ok" -eq 1 ]; then service_running=0; return 0; fi; return 1; }
+service_is_active() { [ "$service_running" -eq 1 ]; }
 ss() { printf 'LISTEN 0 128 0.0.0.0:10000 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10001 0.0.0.0:*\n'; }
 sleep() { :; }
 get_public_ip() { :; }
@@ -435,10 +449,684 @@ install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$B
 restart_count=0
 service_restart() {
     restart_count=$((restart_count + 1))
-    [ "$restart_count" -gt 1 ]
+    if [ "$restart_count" -gt 1 ]; then service_running=1; return 0; fi
+    return 1
 }
 if do_install >/dev/null 2>&1; then fail 'failed upgrade reported success'; fi
 grep -q 'echo old' "$BIN_PATH" || fail 'previous realm binary not restored'
 [ "$restart_count" -eq 2 ] || fail 'previous realm service not restarted'
 
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery\n'
+# ---------- 9. 第一批端口跳跃修复回归（F1/F2/F3/F4/F7/F10/F11/F23/F24/F25/F26/F27/F28） ----------
+# 本节用新端口 10003-10006 做 add_rule，ss mock 要先扩到这些端口（否则 port_is_listening 验不过）
+ss() { printf 'LISTEN 0 128 0.0.0.0:10000 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10001 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10003 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10004 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10005 0.0.0.0:*\nLISTEN 0 128 0.0.0.0:10006 0.0.0.0:*\n'; }
+# F10: 回环地址（127/8、大小写、IPv4 映射）
+for lb in 127.0.0.1 127.0.0.2 127.255.255.255 localhost LocalHost LOCALHOST ::1 ::ffff:127.0.0.1; do
+    is_loopback_addr "$lb" || fail "is_loopback_addr rejected: $lb"
+done
+for not_lb in 8.8.8.8 128.0.0.1 192.168.1.1 ::ffff:8.8.8.8 example.com; do
+    is_loopback_addr "$not_lb" && fail "is_loopback_addr accepted non-loopback: $not_lb"
+done
+
+# F1: set_hop 变量名不冲突（调用方变量名与 parse 内部 local 同名也不丢规范值）
+hop_fail=0
+set_hop 10000 "47893 21933" >/dev/null || fail 'F1 set_hop discrete failed'
+grep -qxF '10000|21933|21933' "$HOP_FILE" || fail 'F1 hop.list missing 21933'
+grep -qxF '10000|47893|47893' "$HOP_FILE" || fail 'F1 hop.list missing 47893'
+[ "$(get_hop 10000)" = '21933,47893' ] || fail "F1 get_hop not normalised: $(get_hop 10000)"
+grep -qF -- '--dport 21933 -j REDIRECT --to-ports 10000' "$HOP_SCRIPT" || fail 'F1 hop.sh missing 21933 redirect'
+set_hop 10001 "20000:20010" >/dev/null || fail 'F1 set_hop colon range failed'
+[ "$(get_hop 10001)" = '20000-20010' ] || fail "F1 colon range not normalised: $(get_hop 10001)"
+grep -qxF '10001|20000|20010' "$HOP_FILE" || fail 'F1 hop.list missing colon range'
+
+# F23: hop_spec_items 非法输入要返回非 0；hop_conflict / hop_spec_udp_busy 解析失败要报错返回 1
+for bad_item in "99999" "50000-20000" "0443" "21933-" "abc" "21933,99999" "0-100" "65536"; do
+    if hop_spec_items "$bad_item" >/dev/null 2>&1; then fail "F23 hop_spec_items accepted: $bad_item"; fi
+done
+hop_spec_items "21933,20000-20010" >/dev/null || fail 'F23 hop_spec_items valid spec rejected'
+if hop_conflict 10000 "99999" 2>"$tmp/f23.err"; then fail 'F23 hop_conflict accepted bad spec'; fi
+[ -s "$tmp/f23.err" ] || fail 'F23 hop_conflict bad spec gave no error'
+if hop_spec_udp_busy "99999" 2>"$tmp/f23b.err"; then fail 'F23 hop_spec_udp_busy accepted bad spec'; fi
+[ -s "$tmp/f23b.err" ] || fail 'F23 hop_spec_udp_busy bad spec gave no error'
+
+# F24: 手写损坏 hop.list（s>e 行 + 乱序），get_hop 跳过坏行并按起始端口排序
+printf '10002|50000|20000\n10002|47893|47893\n10002|21933|21933\n' >> "$HOP_FILE"
+[ "$(get_hop 10002)" = '21933,47893' ] || fail "F24 get_hop damaged list wrong: $(get_hop 10002)"
+awk -F'|' -v p=10002 '$1 != p' "$HOP_FILE" > "$tmp/hop.clean" && mv -f "$tmp/hop.clean" "$HOP_FILE"
+
+# F11: 跳跃端口包含本规则自己的中转端口要被拒绝
+LISTEN_PORT=10000 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=selfhop HOP_RANGE=9999-10001
+if add_rule >/dev/null 2>&1; then fail 'F11 hop range containing own listen port accepted'; fi
+[ "$(get_hop 10000)" = '21933,47893' ] || fail 'F11 existing hop changed after rejected self-hop'
+HOP_RANGE=
+
+# F27: port_in_other_hop 单端口文案不印 21933-21933
+f27_out="$(port_in_other_hop 21933 2>&1)" || true
+case "$f27_out" in *"21933-21933"*) fail 'F27 single hop port printed as range 21933-21933' ;; esac
+case "$f27_out" in *"21933"*) ;; *) fail 'F27 port_in_other_hop gave no 21933 message' ;; esac
+
+# F2: 客户端提示三段分支（先清掉会重叠的旧跳跃）
+rm -f "$HOP_FILE"
+write_hop_script || fail 'F2 write empty hop script failed'
+LISTEN_PORT=10003 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=f2range HOP_RANGE=20000-50000
+f2_out="$(add_rule 2>&1)" || fail 'F2 add with range failed'
+case "$f2_out" in *"hy2://"*":20000-50000"*) fail 'F2 range printed illegal hy2://IP:20000-50000' ;; esac
+case "$f2_out" in *"ports: '20000-50000'"*) ;; *) fail "F2 range missing ports: '20000-50000': $f2_out" ;; esac
+grep -qxF '10003|20000|50000' "$HOP_FILE" || fail 'F2 range hop not recorded'
+LISTEN_PORT=10003
+del_rule >/dev/null || fail 'F2 delete range rule'
+LISTEN_PORT=10004 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=f2single HOP_RANGE=21933
+f2_out="$(add_rule 2>&1)" || fail 'F2 add with single port failed'
+case "$f2_out" in *"hy2://"*":21933"*) ;; *) fail "F2 single port missing hy2://IP:21933: $f2_out" ;; esac
+grep -qxF '10004|21933|21933' "$HOP_FILE" || fail 'F2 single hop not recorded'
+LISTEN_PORT=10004
+del_rule >/dev/null || fail 'F2 delete single rule'
+HOP_RANGE=
+
+# F3: 服务文件去掉 hop.sh 行后，无跳跃 add/del 要补写 hook
+hook_calls=0
+write_service() { hook_calls=$((hook_calls + 1)); printf 'ExecStartPre=-/bin/sh /etc/realm/hop.sh\n' >> "$SYSTEMD_UNIT"; }
+INIT_SYSTEM="systemd"
+printf '[Service]\nExecStart=/usr/local/bin/realm\n' > "$SYSTEMD_UNIT"
+LISTEN_PORT=10005 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=f3plain HOP_RANGE=
+add_rule >/dev/null || fail 'F3 plain add failed'
+[ "$hook_calls" -ge 1 ] || fail 'F3 ensure_hop_hook not called on plain add'
+grep -q 'hop.sh' "$SYSTEMD_UNIT" || fail 'F3 service file not fixed on plain add'
+printf '[Service]\nExecStart=/usr/local/bin/realm\n' > "$SYSTEMD_UNIT"
+hook_calls=0
+LISTEN_PORT=10005
+del_rule >/dev/null || fail 'F3 delete plain rule failed'
+[ "$hook_calls" -ge 1 ] || fail 'F3 ensure_hop_hook not called on plain del'
+grep -q 'hop.sh' "$SYSTEMD_UNIT" || fail 'F3 service file not fixed on plain del'
+write_service() { :; }
+
+# F4: run_hop_script 首次失败时，del 后 hop.list 无该端口行且不输出成功语
+LISTEN_PORT=10006 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=f4hop HOP_RANGE=30001
+add_rule >/dev/null || fail 'F4 setup add with hop failed'
+grep -qxF '10006|30001|30001' "$HOP_FILE" || fail 'F4 setup hop not recorded'
+hop_fail_first=1
+run_hop_script() {
+    hop_runs=$((hop_runs + 1))
+    if [ "$hop_fail_first" -eq 1 ]; then hop_fail_first=0; return 1; fi
+    return 0
+}
+f4_out="$(LISTEN_PORT=10006 del_rule 2>&1)" || true
+case "$f4_out" in *"已删除端口 10006"*) fail 'F4 del printed success after set_hop failure' ;; esac
+if grep -q '^10006|' "$HOP_FILE"; then fail 'F4 hop lines left after failed del'; fi
+run_hop_script() { hop_runs=$((hop_runs + 1)); [ "$hop_fail" -eq 0 ]; }
+hop_fail=0
+HOP_RANGE=
+
+# F7: awk 写入失败时 set_hop 失败且原 hop.list 原样保留
+cp -p "$HOP_FILE" "$tmp/hop.before"
+awk() { return 1; }
+if set_hop 10000 "30002" >/dev/null 2>&1; then fail 'F7 set_hop succeeded when awk failed'; fi
+unset -f awk
+cmp -s "$tmp/hop.before" "$HOP_FILE" || fail 'F7 hop.list changed after failed set_hop'
+
+# F26: iptables 缺失时生成的 hop.sh 写日志到 stderr 后仍退出 0
+write_hop_script || fail 'F26 write hop script failed'
+mkdir -p "$tmp/emptybin"
+PATH="$tmp/emptybin" /bin/sh "$HOP_SCRIPT" 2>"$tmp/f26.err"
+[ "$?" -eq 0 ] || fail 'F26 hop.sh exited non-zero without iptables'
+grep -q 'iptables' "$tmp/f26.err" || fail 'F26 hop.sh gave no iptables message on stderr'
+
+# F25: 超大序号（pty 下交互删除）无 integer 噪音且规则未动
+cat > "$tmp/f25_child.sh" <<'CHILD_EOF'
+#!/bin/bash
+cd "$F25_DIR" || exit 1
+source ./install.sh
+CONF_DIR="$F25_TMP/realm"
+CONF_FILE="$CONF_DIR/config.json"
+RULES_FILE="$CONF_DIR/rules.list"
+FIREWALL_FILE="$CONF_DIR/firewall.list"
+HOP_FILE="$CONF_DIR/hop.list"
+HOP_SCRIPT="$CONF_DIR/hop.sh"
+BIN_PATH="$F25_TMP/realm-bin"
+del_rule
+echo "DEL_RC=$?"
+CHILD_EOF
+chmod +x "$tmp/f25_child.sh"
+printf '99999999999999999999\n' | script -qec "F25_TMP='$tmp' F25_DIR='$PWD' bash '$tmp/f25_child.sh'" /dev/null > "$tmp/f25.out" 2>&1 || true
+if grep -q 'integer expression expected' "$tmp/f25.out"; then fail 'F25 huge serial printed integer expression noise'; fi
+grep -q '请输入正整数序号' "$tmp/f25.out" || fail 'F25 huge serial not rejected with proper message'
+expect_rule '10000|1.2.3.4|443|first'
+
+# F28: 删 hop.sh 留 hop.list，跑 do_install（mock）断言 hop.sh 被重建
+printf '10000|21933|21933\n' > "$HOP_FILE"
+rm -f "$HOP_SCRIPT"
+do_install >/dev/null 2>&1 || fail 'F28 do_install failed'
+[ -f "$HOP_SCRIPT" ] || fail 'F28 hop.sh not rebuilt by do_install'
+grep -qF -- '--dport 21933 -j REDIRECT --to-ports 10000' "$HOP_SCRIPT" || fail 'F28 rebuilt hop.sh missing redirect'
+set_hop 10000 "" >/dev/null || fail 'F28 cleanup set_hop failed'
+
+# ---------- 10. 第二批安装/升级/服务/健壮性修复回归（F5/F8/F12/F13/F18/F19/F20/F29/F30/F31/F33/F34/F35/F36/F37） ----------
+# F30: service_start 死代码已删（全仓库无定义、无调用）
+if grep -q 'service_start' ./install.sh; then fail 'F30 service_start still present in install.sh'; fi
+declare -F service_restart >/dev/null || fail 'F30 service_restart missing after service_start removal'
+
+# F34: change_rules 的 awk 失败要报错；回滚 cp 失败时备份保留
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F34 setup gen_config failed'
+awk() { return 1; }
+if change_rules add 10001 5.6.7.8 443 note >"$tmp/f34.out" 2>&1; then fail 'F34 change_rules succeeded when awk failed'; fi
+unset -f awk
+grep -q '写入规则文件失败' "$tmp/f34.out" || fail 'F34 awk failure gave no error'
+expect_rule '10000|1.2.3.4|443|first'
+# 回滚 cp 失败时备份保留：先让 apply_and_verify 失败，再让恢复用的 cp 失败
+service_restart() { return 1; }
+service_is_active() { return 0; }
+cp() {
+    local _last="${@: -1}"
+    if [ "$_last" = "$RULES_FILE" ]; then return 1; fi
+    command cp "$@"
+}
+if change_rules add 10001 5.6.7.8 443 note >"$tmp/f34b.out" 2>&1; then fail 'F34 change_rules succeeded when rollback cp failed'; fi
+unset -f cp
+grep -q '恢复原规则文件失败' "$tmp/f34b.out" || fail 'F34 rollback cp failure gave no error'
+[ -n "$(ls "$CONF_DIR"/.rules.bak.* 2>/dev/null)" ] || fail 'F34 rollback backup was deleted after failed restore'
+rm -f "$CONF_DIR"/.rules.bak.*
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F34 cleanup gen_config failed'
+
+# F8: install_realm_bin 在覆盖后失败，旧二进制必须先恢复再删备份
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf 'old-config-marker\n' > "$CONF_FILE"
+printf '[Unit]\nold-unit-marker\n' > "$SYSTEMD_UNIT"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+install_realm_bin() { printf '#!/bin/sh\necho BAD-NEW\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; return 1; }
+service_restart() { restart_calls=$((restart_calls + 1)); return 0; }
+service_is_active() { return 0; }
+INIT_SYSTEM="systemd"
+if do_install >/dev/null 2>&1; then fail 'F8 do_install succeeded when install_realm_bin failed'; fi
+grep -q 'echo old' "$BIN_PATH" || fail 'F8 old binary not restored after install_realm_bin failure'
+grep -q 'old-config-marker' "$CONF_FILE" || fail 'F8 old config not restored after install_realm_bin failure'
+# 恢复 §8 风格的 install_realm_bin mock，供 F5 用
+install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; }
+
+# F5: do_install 任一步失败，旧 config.json/服务文件/旧二进制都要恢复
+eval "$original_write_service"
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf 'old-config-marker\n' > "$CONF_FILE"
+printf '[Unit]\nold-unit-marker\n' > "$SYSTEMD_UNIT"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n10000|9.9.9.9|999|dup\n' > "$RULES_FILE"
+if do_install >/dev/null 2>&1; then fail 'F5 do_install succeeded with duplicate listen ports'; fi
+grep -q 'echo old' "$BIN_PATH" || fail 'F5 old binary not restored'
+grep -q 'old-config-marker' "$CONF_FILE" || fail 'F5 old config.json not restored'
+grep -q 'old-unit-marker' "$SYSTEMD_UNIT" || fail 'F5 old service file not restored'
+# F5 第二组：mock write_service 写坏 unit 后失败，旧 unit 必须恢复
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf 'old-config-marker\n' > "$CONF_FILE"
+printf '[Unit]\nold-unit-marker\n' > "$SYSTEMD_UNIT"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+write_service() { printf 'CORRUPTED-UNIT\n' > "$SYSTEMD_UNIT"; return 1; }
+if do_install >/dev/null 2>&1; then fail 'F5 do_install succeeded when write_service failed'; fi
+grep -q 'old-unit-marker' "$SYSTEMD_UNIT" || fail 'F5 old unit not restored after write_service failure'
+grep -q 'echo old' "$BIN_PATH" || fail 'F5 old binary not restored after write_service failure'
+grep -q 'old-config-marker' "$CONF_FILE" || fail 'F5 old config not restored after write_service failure'
+eval "$original_write_service"
+
+# F19: 下载的包版本号不符，安装失败且旧二进制保留；版本号相符则放行
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+get_realm_version() { echo "v9.9.9"; }
+download_realm() {
+    local dest="$3"
+    mkdir -p "$tmp/fake-realm-pkg"
+    printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "realm 1.0.0"; elif [ "${1:-}" = "--help" ]; then echo "realm 1.0.0"; exit 0; fi\nexit 0\n' > "$tmp/fake-realm-pkg/realm"
+    chmod +x "$tmp/fake-realm-pkg/realm"
+    tar -czf "$dest" -C "$tmp/fake-realm-pkg" realm
+}
+ask_yes() { return 0; }
+eval "$original_install_realm_bin"
+if do_install >/dev/null 2>&1; then fail 'F19 do_install succeeded with mismatched realm version'; fi
+grep -q 'echo old' "$BIN_PATH" || fail 'F19 old binary not kept after version mismatch'
+# 版本号相符时放行（直接调 install_realm_bin，不走 do_install 的服务流程）
+get_realm_version() { echo "v1.0.0"; }
+install_realm_bin >/dev/null 2>&1 || fail 'F19 install_realm_bin rejected matching version'
+"$BIN_PATH" --version 2>/dev/null | grep -q 'realm 1.0.0' || fail 'F19 matching version binary not installed'
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+eval "$original_ask_yes"
+eval "$original_get_realm_version"
+eval "$original_download_realm"
+install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; }
+
+# F20: rules.list 两行同端口，gen_config 失败且旧 config.json 不被覆盖；非法行只警告一次
+printf 'old-config-marker\n' > "$CONF_FILE"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n10000|9.9.9.9|999|dup\n' > "$RULES_FILE"
+if gen_config >/dev/null 2>&1; then fail 'F20 gen_config succeeded with duplicate listen ports'; fi
+grep -q 'old-config-marker' "$CONF_FILE" || fail 'F20 config.json overwritten despite duplicate ports'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\nbadline-no-pipes\n' > "$RULES_FILE"
+f20_warns="$(list_rules 2>&1 | grep -c '非法行')"
+[ "$f20_warns" -eq 1 ] || fail "F20 list_rules illegal-line warning count wrong: $f20_warns"
+printf '# 格式：监听端口|目标地址|目标端口|备注\nbadline-no-pipes\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+f20_out="$(has_rules 2>&1)"
+[ "$(printf '%s' "$f20_out" | grep -c '非法行')" -eq 1 ] || fail 'F20 has_rules illegal-line warning count wrong'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F20 cleanup gen_config failed'
+
+# F12: service_is_active 前两次假、第三次真，del 与 do_restart 都要成功（3 次 × 1 秒轮询）
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n10001|5.6.7.8|443|second\n' > "$RULES_FILE"
+gen_config || fail 'F12 setup gen_config failed'
+active_calls=0
+service_is_active() { active_calls=$((active_calls + 1)); [ "$active_calls" -ge 3 ]; }
+service_restart() { restart_calls=$((restart_calls + 1)); return 0; }
+service_stop() { stop_calls=$((stop_calls + 1)); return 0; }
+LISTEN_PORT=10001
+del_rule >/dev/null 2>&1 || fail 'F12 del failed when service became active on 3rd poll'
+[ "$active_calls" -eq 3 ] || fail "F12 del polled service_is_active $active_calls times, expected 3"
+rule_exists 10001 && fail 'F12 rule not deleted'
+active_calls=0
+do_restart >/dev/null 2>&1 || fail 'F12 do_restart failed when service became active on 3rd poll'
+[ "$active_calls" -eq 3 ] || fail "F12 do_restart polled service_is_active $active_calls times, expected 3"
+
+# F13: service_stop 返回 1 但服务已停（is_active 为假），删最后一条规则仍成功
+service_stop() { return 1; }
+service_is_active() { return 1; }
+LISTEN_PORT=10000
+del_rule >/dev/null 2>&1 || fail 'F13 del failed when stop failed but service already inactive'
+rule_exists 10000 && fail 'F13 rule not deleted'
+service_stop() { stop_calls=$((stop_calls + 1)); service_running=0; return 0; }
+service_is_active() { return 0; }
+
+# F18: rules.list 有非法行且服务起不来，do_restart 失败时旧 config.json 恢复、服务仍在跑
+printf 'old-config-marker\n' > "$CONF_FILE"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\nbadline-no-pipes\n' > "$RULES_FILE"
+f18_restarts=0
+service_restart() { f18_restarts=$((f18_restarts + 1)); [ "$f18_restarts" -gt 1 ]; }
+service_is_active() { return 0; }
+if do_restart >/dev/null 2>&1; then fail 'F18 do_restart succeeded when service failed to start'; fi
+grep -q 'old-config-marker' "$CONF_FILE" || fail 'F18 old config.json not restored after failed restart'
+grep -q 'badline-no-pipes' "$RULES_FILE" || fail 'F18 rules.list not restored after failed restart'
+[ "$f18_restarts" -eq 2 ] || fail "F18 rollback restart not called (got $f18_restarts)"
+service_is_active >/dev/null || fail 'F18 service not active after rollback'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F18 cleanup gen_config failed'
+
+# F29: INIT_SYSTEM 为空且检测不到时，do_uninstall 报错退出、不删任何东西
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+INIT_SYSTEM=""
+if UNINSTALL_CONFIRM=yes do_uninstall >/dev/null 2>&1; then fail 'F29 do_uninstall succeeded with unknown init system'; fi
+[ -x "$BIN_PATH" ] || fail 'F29 do_uninstall deleted binary with unknown init system'
+[ -f "$RULES_FILE" ] || fail 'F29 do_uninstall deleted rules with unknown init system'
+INIT_SYSTEM="systemd"
+
+# F31: apk 也要 3 次重试（前两次失败、第三次成功；一直失败则 3 次后返回 1）
+apk_calls=0
+apk() { apk_calls=$((apk_calls + 1)); [ "$apk_calls" -ge 3 ]; }
+if ! apk_install_retry curl >/dev/null 2>&1; then fail 'F31 apk_install_retry did not succeed on 3rd try'; fi
+[ "$apk_calls" -eq 3 ] || fail "F31 apk retry call count wrong: $apk_calls"
+apk() { apk_calls=$((apk_calls + 1)); return 1; }
+apk_calls=0
+if apk_install_retry curl >/dev/null 2>&1; then fail 'F31 apk_install_retry succeeded when apk always fails'; fi
+[ "$apk_calls" -eq 3 ] || fail "F31 apk always-fail call count wrong: $apk_calls"
+# F31+F37：install_deps 的 apk 分支走重试壳，且缺 timeout 时把 coreutils 纳入依赖
+# （§8 把 install_deps mock 成空函数，这里先恢复真实版本）
+eval "$original_install_deps"
+apk_args=""
+apk() { apk_args="$*"; return 0; }
+old_path="$PATH"
+PATH="$tmp/emptybin"
+PKG_MGR="apk"
+install_deps >/dev/null 2>&1 || fail 'F31/F37 install_deps apk branch failed'
+PATH="$old_path"
+PKG_MGR="apt-get"
+case "$apk_args" in *"coreutils"*) ;; *) fail "F37 install_deps did not require coreutils without timeout: $apk_args" ;; esac
+unset -f apk
+install_deps() { :; }
+
+# F33: 端口收集失败时卸载必须停下，不能删文件（否则防火墙规则漏关变孤儿）
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+printf '10000|iptables|tcp\n' > "$FIREWALL_FILE"
+printf '#!/bin/sh\necho old\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+INIT_SYSTEM="systemd"
+awk() { return 1; }
+if UNINSTALL_CONFIRM=yes do_uninstall >/dev/null 2>&1; then fail 'F33 do_uninstall succeeded when port collection failed'; fi
+unset -f awk
+[ -x "$BIN_PATH" ] || fail 'F33 do_uninstall deleted binary after failed port collection'
+[ -f "$RULES_FILE" ] || fail 'F33 do_uninstall deleted rules after failed port collection'
+
+# F35: 规则文件本身是目录（模拟 /etc/realm 不可写）时 ensure_rules_file 必须报错
+rm -f "$RULES_FILE"
+mkdir -p "$RULES_FILE"
+if ensure_rules_file >"$tmp/f35.out" 2>&1; then fail 'F35 ensure_rules_file succeeded with RULES_FILE as directory'; fi
+grep -q '规则文件' "$tmp/f35.out" || fail 'F35 ensure_rules_file gave no error'
+rmdir "$RULES_FILE"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+
+# F36：EXIT/INT/TERM trap 已注册，清理函数可调且真的清掉登记文件
+(
+    source ./install.sh
+    trap -p EXIT | grep -q 'cleanup_temp_files' || exit 1
+    trap -p INT | grep -q 'exit 130' || exit 1
+    trap -p TERM | grep -q 'exit 143' || exit 1
+    declare -F register_cleanup unregister_cleanup cleanup_temp_files >/dev/null || exit 1
+    f36_file="$(mktemp)"
+    register_cleanup "$f36_file"
+    cleanup_temp_files
+    [ ! -e "$f36_file" ] || exit 1
+) || fail 'F36 trap/cleanup check failed'
+
+# F37: 无 timeout 命令时跳过探测并提示，不做无超时探测
+old_path="$PATH"
+PATH="$tmp/emptybin"
+f37_out="$(probe_tcp_target 1.2.3.4 443 2>&1)"
+f37_rc=$?
+PATH="$old_path"
+[ "$f37_rc" -eq 0 ] || fail 'F37 probe without timeout did not skip with success'
+case "$f37_out" in *"timeout"*) ;; *) fail "F37 probe without timeout gave no hint: $f37_out" ;; esac
+
+# ---------- 11. 第三批防火墙/并发/SHA256/README 修复回归（F6/F14/F15/F16/F17/F21/F32/F9/F38/P1） ----------
+# F40 已销账：git 历史核实 hop.list 自 f720ba1 引入起一直是三字段（监听|起始|结束），
+# 从未有过两字段形态，无需迁移（见汇报）。
+service_restart() { return 0; }
+service_is_active() { return 0; }
+service_stop() { return 0; }
+
+# F6: close_firewall 对 20000 返回 1，do_uninstall 必须失败、保留 firewall.list、不报“干干净净”
+mkdir -p "$CONF_DIR"
+printf '#!/bin/sh\nexit 0\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf '#!/bin/bash\n# dummy\n' > "$SHORTCUT"; chmod +x "$SHORTCUT"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+printf '10000|iptables|tcp\n20000|iptables|udp\n' > "$FIREWALL_FILE"
+rm -f "$HOP_FILE" "$HOP_SCRIPT"
+INIT_SYSTEM="systemd"
+close_firewall() { case "${1:-}" in 20000) return 1 ;; *) return 0 ;; esac; }
+f6_out="$(UNINSTALL_CONFIRM=yes do_uninstall 2>&1)" || true
+case "$f6_out" in *"20000"*) ;; *) fail "F6 do_uninstall did not list failed port 20000: $f6_out" ;; esac
+case "$f6_out" in *"干干净净"*) fail 'F6 do_uninstall printed success despite failed firewall cleanup' ;; esac
+f6_kept="$(ls -d "$tmp"/realm.uninstalled-* 2>/dev/null)"
+[ -n "$f6_kept" ] || fail 'F6 CONF_DIR was not preserved on failed uninstall'
+[ -f "$f6_kept/firewall.list" ] || fail 'F6 firewall.list not preserved on failed uninstall'
+grep -qxF '20000|iptables|udp' "$f6_kept/firewall.list" || fail 'F6 preserved firewall.list lost the failed port'
+[ -x "$BIN_PATH" ] || fail 'F6 binary removed despite failed uninstall'
+[ ! -e "$CONF_DIR" ] || fail 'F6 CONF_DIR still in place after failed uninstall (should be renamed)'
+rm -rf "$tmp"/realm.uninstalled-*
+mkdir -p "$CONF_DIR"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F6 cleanup gen_config failed'
+
+# 以下用真实的 open/close/save 函数
+eval "$original_open_firewall"
+eval "$original_close_firewall"
+eval "$original_save_firewall"
+
+# F14: firewall-cmd --reload 失败 → close_firewall 非 0 且记录保留；reload 成功后记录才消失
+fw_tcp=1
+fw_udp=1
+fw_reloads=0
+fw_reload_fail=1
+firewall-cmd() {
+    case "${1:-}" in
+        --state) return 0 ;;
+        --reload) fw_reloads=$((fw_reloads + 1)); [ "$fw_reload_fail" -eq 0 ] ;;
+        --permanent)
+            case "${2:-}" in
+                --query-port=10000/tcp) [ "$fw_tcp" -eq 1 ] ;;
+                --query-port=10000/udp) [ "$fw_udp" -eq 1 ] ;;
+                --remove-port=10000/tcp) fw_tcp=0 ;;
+                --remove-port=10000/udp) fw_udp=0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+ufw() { return 1; }
+printf '10000|firewalld|tcp\n10000|firewalld|udp\n' > "$FIREWALL_FILE"
+if close_firewall 10000 >/dev/null 2>&1; then fail 'F14 close_firewall succeeded when firewalld reload failed'; fi
+grep -qxF '10000|firewalld|tcp' "$FIREWALL_FILE" || fail 'F14 firewalld record dropped despite reload failure'
+grep -qxF '10000|firewalld|udp' "$FIREWALL_FILE" || fail 'F14 firewalld udp record dropped despite reload failure'
+fw_reload_fail=0
+close_firewall 10000 >/dev/null 2>&1 || fail 'F14 close_firewall failed after reload fixed'
+if grep -q '^10000|' "$FIREWALL_FILE"; then fail 'F14 firewalld records kept after successful close'; fi
+firewall-cmd() { return 1; }
+
+# F14: ufw delete 失败 → close 非 0 且记录保留，del_rule 不输出成功语
+ufw_present=1
+ufw() {
+    if [ "${1:-}" = status ]; then
+        if [ "${2:-}" = numbered ]; then
+            printf 'Status: active\n\n     To                         Action      From\n     --                         ------      ----\n[ 1] 10000/tcp                  ALLOW IN    Anywhere\n[ 2] 10000/udp                  ALLOW IN    Anywhere\n'
+        elif [ "$ufw_present" -eq 1 ]; then
+            printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n10000/tcp                  ALLOW       Anywhere\n10000/udp                  ALLOW       Anywhere\n'
+        else
+            printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n'
+        fi
+        return 0
+    elif [ "${1:-}" = --force ]; then
+        return 1
+    fi
+    return 0
+}
+printf '10000|ufw|tcp\n10000|ufw|udp\n' > "$FIREWALL_FILE"
+if close_firewall 10000 >/dev/null 2>&1; then fail 'F14 close_firewall succeeded when ufw delete failed'; fi
+grep -qxF '10000|ufw|tcp' "$FIREWALL_FILE" || fail 'F14 ufw record dropped despite delete failure'
+# ufw 里已没有这条规则 → 已清理干净，直接丢弃记录、不算失败
+ufw_present=0
+close_firewall 10000 >/dev/null 2>&1 || fail 'F14 close_firewall failed when ufw rule already gone'
+if grep -q '^10000|' "$FIREWALL_FILE"; then fail 'F14 stale ufw record kept after rule already gone'; fi
+ufw_present=1
+# del_rule：close 失败时不打印成功语
+# （删最后一条规则时服务须显示已停——F13 路径——否则 change_rules 会回滚）
+service_is_active() { return 1; }
+close_firewall() { return 1; }
+f14_out="$(LISTEN_PORT=10000 del_rule 2>&1)" || true
+service_is_active() { return 0; }
+case "$f14_out" in *"已删除端口 10000"*) fail 'F14 del_rule printed success after close_firewall failure' ;; esac
+rule_exists 10000 && fail 'F14 rule not deleted even though del_rule failed on firewall (rule itself should be gone)'
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+gen_config || fail 'F14 cleanup gen_config failed'
+eval "$original_close_firewall"
+
+# F15: netfilter-persistent 返回 1 → save_firewall 非 0；成功则 0；无持久化服务则 2
+PKG_MGR="apt-get"
+fake_nfp="$tmp/fake_nfp"
+mkdir -p "$fake_nfp"
+printf '#!/bin/sh\nexit 1\n' > "$fake_nfp/netfilter-persistent"
+chmod +x "$fake_nfp/netfilter-persistent"
+if PATH="$fake_nfp:$PATH" save_firewall 1; then fail 'F15 save_firewall succeeded when netfilter-persistent failed'; fi
+printf '#!/bin/sh\nexit 0\n' > "$fake_nfp/netfilter-persistent"
+PATH="$fake_nfp:$PATH" save_firewall 1 || fail 'F15 save_firewall failed when netfilter-persistent succeeded'
+PATH="$tmp/emptybin" save_firewall 0 2>/dev/null
+[ "$?" -eq 2 ] || fail 'F15 save_firewall did not return 2 without persistence service'
+PKG_MGR="apk"
+save_firewall 0 2>/dev/null
+[ "$?" -eq 2 ] || fail 'F15 save_firewall on Alpine without init script did not return 2'
+PKG_MGR="apt-get"
+# F15: open_firewall 存盘失败时输出重启后可能失效的警告
+ufw() { return 1; }
+firewall-cmd() { return 1; }
+tcp_present=1
+udp_present=0
+iptables() {
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    local operation="$1" proto="$4"
+    case "$operation:$proto" in
+        -C:tcp) [ "$tcp_present" -eq 1 ] ;;
+        -C:udp) [ "$udp_present" -eq 1 ] ;;
+        -I:udp) udp_present=1 ;;
+        -D:udp) udp_present=0 ;;
+        *) return 0 ;;
+    esac
+}
+printf '#!/bin/sh\nexit 1\n' > "$fake_nfp/netfilter-persistent"
+: > "$FIREWALL_FILE"
+f15_out="$(PATH="$fake_nfp:$PATH" open_firewall 10000 2>&1)"
+case "$f15_out" in *"重启后"*) ;; *) fail "F15 open_firewall gave no reboot warning on save failure: $f15_out" ;; esac
+save_firewall() { :; }
+
+# F16: ufw 里有同端口 DENY 时警告；allow 后复核 ALLOW 生效
+ufw16_tcp="DENY"
+ufw() {
+    if [ "${1:-}" = status ]; then
+        printf 'Status: active\n\nTo                         Action      From\n--                         ------      ----\n10000/tcp                  %s        Anywhere\n10000/udp                  ALLOW       Anywhere\n' "$ufw16_tcp"
+        return 0
+    elif [ "${1:-}" = allow ]; then
+        case "${2:-}" in 10000/tcp) ufw16_tcp="ALLOW" ;; esac
+        return 0
+    fi
+    return 0
+}
+: > "$FIREWALL_FILE"
+f16_out="$(open_firewall 10000 2>&1)"
+f16_rc=$?
+case "$f16_out" in *"DENY"*) ;; *) fail "F16 no DENY warning: $f16_out" ;; esac
+case "$f16_out" in *"复核未见"*) fail "F16 re-check warned even though ALLOW took effect: $f16_out" ;; esac
+[ "$f16_rc" -eq 0 ] || fail "F16 open_firewall failed after ALLOW took effect (rc=$f16_rc)"
+
+# F17: open 时 -I 带 --comment "zhuanfa-<port>"；旧无备注规则 close 时先试带备注、再按规格删并警告
+# （iptables mock 用独立变量 f17_log 记日志：close_firewall 的 local tmp 会遮住全局 $tmp）
+f17_log="$tmp/f17.log"
+ufw() { return 1; }
+firewall-cmd() { return 1; }
+: > "$f17_log"
+iptables() {
+    printf '%s\n' "$*" >> "$f17_log"
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) return 1 ;;
+        -I|-D) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+: > "$FIREWALL_FILE"
+open_firewall 10000 >/dev/null 2>&1
+grep -q -- '--comment zhuanfa-10000' "$f17_log" || fail 'F17 iptables insert missing --comment zhuanfa-10000'
+grep -q -- '-I INPUT' "$f17_log" || fail 'F17 iptables insert not logged'
+# 旧规则（无备注）：带备注 -C 不中，按规格 -C 中，-D 不带备注，并警告“无备注”
+: > "$f17_log"
+iptables() {
+    printf '%s\n' "$*" >> "$f17_log"
+    local has_comment=0 a
+    for a in "$@"; do [ "$a" = "--comment" ] && has_comment=1; done
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) [ "$has_comment" -eq 0 ] ;;
+        -I|-D) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+printf '10000|iptables|tcp\n' > "$FIREWALL_FILE"
+f17_out="$(close_firewall 10000 2>&1)"
+f17_rc=$?
+[ "$f17_rc" -eq 0 ] || fail "F17 close of legacy un-commented rule failed (rc=$f17_rc)"
+grep -q -- '-D INPUT -p tcp --dport 10000 -j ACCEPT' "$f17_log" || fail 'F17 legacy rule was not deleted by spec fallback'
+case "$f17_out" in *"无备注"*) ;; *) fail "F17 legacy fallback gave no un-commented warning: $f17_out" ;; esac
+if grep -q '^10000|' "$FIREWALL_FILE"; then fail 'F17 legacy record kept after successful close'; fi
+
+# F21: 两次 acquire，第二次失败；释放后能再拿；缺 flock 时明确报错
+acquire_lock "$tmp/f21.lock" || fail 'F21 first acquire failed'
+if ( unset LOCK_FD; acquire_lock "$tmp/f21.lock" >/dev/null 2>&1 ); then fail 'F21 second acquire succeeded despite held lock'; fi
+release_lock || fail 'F21 release failed'
+acquire_lock "$tmp/f21.lock" || fail 'F21 re-acquire after release failed'
+release_lock
+if ( PATH=/nonexistent-dir acquire_lock "$tmp/f21b.lock" 2>"$tmp/f21.err" ); then fail 'F21 acquire succeeded without flock'; fi
+grep -q 'flock' "$tmp/f21.err" || fail 'F21 missing flock gave no flock error'
+
+# F32: ufw 已安装但未启用时警告一次，提示启用 ufw 或确认走 iptables
+UFW_INACTIVE_WARNED=0
+ufw() { if [ "${1:-}" = status ]; then printf 'Status: inactive\n'; return 0; fi; return 1; }
+firewall-cmd() { return 1; }
+iptables() {
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) return 1 ;;
+        -I|-D) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+: > "$FIREWALL_FILE"
+f32_out="$(open_firewall 10000 2>&1)"
+case "$f32_out" in *"ufw 已安装但未启用"*) ;; *) fail "F32 no ufw-inactive warning: $f32_out" ;; esac
+case "$f32_out" in *"ufw enable"*) ;; *) fail "F32 warning did not mention ufw enable: $f32_out" ;; esac
+
+# F9: 内置 digest 常量、API 取 digest、下载校验（篡改包/错误 digest → 拒绝，正确 digest → 通过，首源 404 → 次源成功）
+[ "$(realm_pinned_sha256 x86_64-unknown-linux-musl)" = "b1cc335547bea8bb2a88178bef12ec7f2363e36200e7ea1d4e1e67627929bf65" ] || fail 'F9 pinned x86_64 digest wrong'
+[ "$(realm_pinned_sha256 aarch64-unknown-linux-musl)" = "f4c0318dd86854da483dcb7645b4f39cae2cc3f91c688fef969d53220b949488" ] || fail 'F9 pinned aarch64 digest wrong'
+[ "$(realm_pinned_sha256 armv7-unknown-linux-musleabihf)" = "ceedaf367c78f911eac227b2b88b3132f964d05a8b71f7a6a7e429dc78ec1862" ] || fail 'F9 pinned armv7 digest wrong'
+[ "$(realm_pinned_sha256 arm-unknown-linux-musleabihf)" = "2e83ca031a96aa171df45f9d929807cd8d2671384698ae2ab54a62d6c347c48c" ] || fail 'F9 pinned arm digest wrong'
+mkdir -p "$tmp/f9-pkg-good" "$tmp/f9-pkg-bad"
+printf '#!/bin/sh\necho realm 2.9.6\n' > "$tmp/f9-pkg-good/realm"
+printf '#!/bin/sh\necho tampered\n' > "$tmp/f9-pkg-bad/realm"
+tar -czf "$tmp/f9-good.tar.gz" -C "$tmp/f9-pkg-good" realm
+tar -czf "$tmp/f9-bad.tar.gz" -C "$tmp/f9-pkg-bad" realm
+f9_good_sha="$(sha256sum "$tmp/f9-good.tar.gz" | awk '{ print $1 }')"
+f9_mode="ok"
+curl() {
+    local _dest="" _url="" _a _prev=""
+    for _a in "$@"; do
+        if [ "$_prev" = "-o" ]; then _dest="$_a"; fi
+        _prev="$_a"
+        case "$_a" in http*) _url="$_a" ;; esac
+    done
+    case "$_url" in
+        *api.github.com*)
+            printf '{\n  "tag_name": "v2.9.6",\n  "assets": [\n    {\n      "name": "realm-x86_64-unknown-linux-musl.tar.gz",\n      "digest": "sha256:%s"\n    }\n  ]\n}\n' "$f9_good_sha"
+            return 0
+            ;;
+    esac
+    case "$f9_mode:$_url" in
+        first404:https://github.com/*) return 22 ;;
+    esac
+    case "$f9_mode" in
+        bad) cp "$f9_bad_tar" "$_dest" ;;
+        *) cp "$f9_good_tar" "$_dest" ;;
+    esac
+    return 0
+}
+f9_bad_tar="$tmp/f9-bad.tar.gz"
+f9_good_tar="$tmp/f9-good.tar.gz"
+[ "$(fetch_realm_digest v2.9.6 x86_64-unknown-linux-musl)" = "$f9_good_sha" ] || fail 'F9 fetch_realm_digest did not return API digest'
+f9_mode="ok"
+download_realm v2.9.6 x86_64-unknown-linux-musl "$tmp/f9-dl.tar.gz" "$f9_good_sha" >/dev/null 2>&1 || fail 'F9 download rejected correct digest'
+f9_mode="bad"
+if download_realm v2.9.6 x86_64-unknown-linux-musl "$tmp/f9-dl.tar.gz" "$f9_good_sha" >/dev/null 2>&1; then fail 'F9 download accepted tampered package'; fi
+f9_mode="ok"
+if download_realm v2.9.6 x86_64-unknown-linux-musl "$tmp/f9-dl.tar.gz" "0000000000000000000000000000000000000000000000000000000000000000" >/dev/null 2>&1; then fail 'F9 download accepted wrong digest'; fi
+f9_mode="first404"
+download_realm v2.9.6 x86_64-unknown-linux-musl "$tmp/f9-dl.tar.gz" "$f9_good_sha" >/dev/null 2>&1 || fail 'F9 download failed when first mirror 404 but second succeeded'
+unset -f curl
+
+# P1: 三种跳跃提示的 Clash ports 一律是带引号字符串，不含列表形式
+ufw() { return 1; }
+firewall-cmd() { return 1; }
+iptables() {
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) return 1 ;;
+        -I|-D) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+save_firewall() { :; }
+rm -f "$HOP_FILE"
+write_hop_script || fail 'P1 setup write hop script failed'
+LISTEN_PORT=10005 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=p1discrete HOP_RANGE="21933 47893 32718 38244"
+p1_out="$(add_rule 2>&1)" || fail 'P1 discrete add failed'
+case "$p1_out" in *"ports: '21933,32718,38244,47893'"*) ;; *) fail "P1 discrete hint not quoted string: $p1_out" ;; esac
+case "$p1_out" in *"ports: ["*) fail 'P1 discrete hint still prints list form' ;; esac
+LISTEN_PORT=10005
+del_rule >/dev/null || fail 'P1 delete discrete rule'
+LISTEN_PORT=10006 TARGET_ADDR=5.6.7.8 TARGET_PORT=443 NOTE=p1single HOP_RANGE=21933
+p1_out="$(add_rule 2>&1)" || fail 'P1 single add failed'
+case "$p1_out" in *"ports: '21933'"*) ;; *) fail "P1 single hint missing ports: '21933': $p1_out" ;; esac
+case "$p1_out" in *"ports: ["*) fail 'P1 single hint still prints list form' ;; esac
+LISTEN_PORT=10006
+del_rule >/dev/null || fail 'P1 delete single rule'
+HOP_RANGE=
+
+# F38: README 区分下载失败与内容不正确，注明 ss 需 root，补非交互用法、卸载、菜单 1 更新、
+# 混写安全组示例、Clash port 是中转端口、不跳跃也要放行 443/UDP；P1：ports 是带引号字符串
+grep -q '下载失败' README.md || fail 'F38 README missing download-failure message'
+grep -q '下载内容不正确' README.md || fail 'F38 README missing bad-content message'
+grep -q '非 root' README.md || fail 'F38 README missing root note for ss -p'
+grep -q 'LISTEN_PORT=10000' README.md || fail 'F38 README missing non-interactive usage'
+grep -q 'UNINSTALL_CONFIRM=yes' README.md || fail 'F38 README missing uninstall usage'
+grep -q 'bash install.sh install' README.md || fail 'F38 README missing install/update usage'
+grep -q "ports: '21933,47893,32718,38244'" README.md || fail 'F38/P1 README ports not quoted string'
+case "$(cat README.md)" in *'ports: ['*) fail 'F38/P1 README still has list-form ports' ;; esac
+grep -q '443/UDP' README.md || fail 'F38 README missing 443/UDP note'
+grep -q '中转端口' README.md || fail 'F38 README missing relay-port note'
+grep -q '字符串' README.md || fail 'F38/P1 README missing ports-is-string note'
+
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 F38 P1)\n' 

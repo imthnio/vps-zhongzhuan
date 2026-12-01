@@ -51,6 +51,7 @@ open_firewall() { :; }
 close_firewall() { :; }
 save_firewall() { :; }
 ensure_iptables() { :; }
+ip6tables() { return 1; }
 hop_runs=0
 hop_fail=0
 run_hop_script() {
@@ -1112,8 +1113,15 @@ if grep -q '^10000|' "$FIREWALL_FILE"; then fail 'F17 legacy record kept after s
 
 # F21: 两次 acquire，第二次失败；释放后能再拿；缺 flock 时自动退回原子 mkdir 目录锁（仍防并发、死进程锁自动回收）
 acquire_lock "$tmp/f21.lock" || fail 'F21 first acquire failed'
+# 验证 acquire_lock / release_lock 不会把当前 shell 的 stderr 永久重定向到 /dev/null
+if [ -L /proc/$$/fd/2 ] && [ "$(readlink /proc/$$/fd/2 2>/dev/null || true)" = "/dev/null" ]; then
+    fail 'F21 acquire_lock redirected shell stderr to /dev/null'
+fi
 if ( unset LOCK_FD LOCK_DIR; acquire_lock "$tmp/f21.lock" >/dev/null 2>&1 ); then fail 'F21 second acquire succeeded despite held lock'; fi
 release_lock || fail 'F21 release failed'
+if [ -L /proc/$$/fd/2 ] && [ "$(readlink /proc/$$/fd/2 2>/dev/null || true)" = "/dev/null" ]; then
+    fail 'F21 release_lock redirected shell stderr to /dev/null'
+fi
 acquire_lock "$tmp/f21.lock" || fail 'F21 re-acquire after release failed'
 release_lock
 # 无 flock 环境：用最小 PATH（保留 mkdir/rm/cat）验证 mkdir 原子锁互斥与僵尸锁自动清理
@@ -1236,13 +1244,15 @@ for _pm in apt-get apk dnf yum pacman zypper opkg xbps-install; do
     printf '#!/bin/sh\nexit 0\n' > "$_u1_dir/$_pm"
     chmod +x "$_u1_dir/$_pm"
     (
-        PATH="$_u1_dir:/usr/bin:/bin"
+        unset -f apt-get apk dnf yum pacman zypper opkg xbps-install systemctl rc-service 2>/dev/null || true
+        PATH="$_u1_dir"
         detect_os >/dev/null 2>&1 || exit 1
         [ "$PKG_MGR" = "$_pm" ] || exit 2
         [ -n "$INIT_SYSTEM" ] || exit 3
     ) || fail "U1 detect_os failed for pkg mgr: $_pm"
 done
 (
+    unset -f apt-get apk dnf yum pacman zypper opkg xbps-install systemctl rc-service 2>/dev/null || true
     PATH="$tmp/emptybin"
     detect_os >/dev/null 2>&1 || exit 1
     [ "$PKG_MGR" = "none" ] || exit 2
@@ -1303,7 +1313,7 @@ grep -q 'TOKIO_WORKER_THREADS=1' "$OPENRC_INIT" || fail 'U3 openrc init missing 
 # standalone 真实启停测试：不 mock service_restart/stop/is_active，跑真实 realm-ctl.sh 托管后台进程
 INIT_SYSTEM="standalone"; MEM_TOTAL_MB=64; LOW_MEM_MODE=1
 STANDALONE_CTL="$CONF_DIR/realm-ctl.sh"
-printf '#!/bin/sh\nexec sleep 30\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+printf '#!/bin/sh\ntrap "exit 0" TERM INT\nsleep 30 &\nwait\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
 eval "$original_service_restart"
 eval "$original_service_stop"
 eval "$original_service_is_active"
@@ -1455,10 +1465,128 @@ printf '10000|20000|50000\n' > "$HOP_FILE"
 write_hop_script || fail 'U9 write_hop_script failed'
 grep -q -- '-I PREROUTING 1 -p udp -j ZHUANFA_HOP' "$HOP_SCRIPT" || fail 'U9 hop.sh missing non-addrtype fallback'
 
-# U10: README.md 一键运行命令必须通过 POSIX sh -n 语法校验
+# U10: README.md 一键运行命令必须通过 POSIX sh -n 语法校验，且单行字节数 < 1020（防 BusyBox/Alpine ash 截断）
 u10_cmd="$(awk '/^```bash/{f=1;next}/^```/{f=0}f' ./README.md)"
 [ -n "$u10_cmd" ] || fail 'U10 README.md one-liner missing'
+[ "$(printf '%s\n' "$u10_cmd" | wc -l)" -eq 1 ] || fail 'U10 README.md one-liner must be a single line'
+u10_bytes="$(printf '%s' "$u10_cmd" | LC_ALL=C wc -c)"
+[ "$u10_bytes" -le 1020 ] || fail "U10 README.md one-liner too long (${u10_bytes} bytes > 1020, BusyBox ash truncates)"
 printf '%s\n' "$u10_cmd" | sh -n || fail 'U10 README.md one-liner failed sh -n'
+# 同时校验 boot.sh 语法与首行 shebang，以及一键命令 → boot.sh 端到端下载/回退流程
+[ -s ./boot.sh ] || fail 'U10 boot.sh missing'
+head -n 1 ./boot.sh | grep -qx '#!/bin/sh' || fail 'U10 boot.sh shebang must be #!/bin/sh'
+sh -n ./boot.sh || fail 'U10 boot.sh failed sh -n'
+u10_bin="$tmp/u10-bin"
+mkdir -p "$u10_bin"
+cat > "$u10_bin/curl" <<EOF
+#!/bin/sh
+out=""
+url=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) out="\$2"; shift 2 ;;
+        -m|--connect-timeout|--max-time) shift 2 ;;
+        -*) shift ;;
+        *) url="\$1"; shift ;;
+    esac
+done
+case "\$url" in
+    https://raw.githubusercontent.com/*/boot.sh)
+        # 模拟主源返回 200 HTML 误报页，验证会自动切到下一个镜像
+        printf '<html>blocked</html>\n' > "\$out"
+        exit 0
+        ;;
+    https://gh-proxy.com/*/boot.sh)
+        printf '#!/bin/sh\necho U10_BOOT_OK\n' > "\$out"
+        exit 0
+        ;;
+    *) exit 22 ;;
+esac
+EOF
+chmod +x "$u10_bin/curl"
+u10_out="$(PATH="$u10_bin:$PATH" sh -c "$u10_cmd" 2>&1)" || fail "U10 one-liner execution failed: $u10_out"
+[ "$u10_out" = "U10_BOOT_OK" ] || fail "U10 unexpected one-liner output: $u10_out"
+# 验证 boot.sh 自身也能正确拉取并校验 install.sh（跳过 HTML 误报页，成功切镜像）
+cat > "$u10_bin/curl" <<EOF
+#!/bin/sh
+out=""
+url=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) out="\$2"; shift 2 ;;
+        -m|--connect-timeout|--max-time) shift 2 ;;
+        -*) shift ;;
+        *) url="\$1"; shift ;;
+    esac
+done
+case "\$url" in
+    https://raw.githubusercontent.com/*/install.sh)
+        printf '<html>blocked</html>\n' > "\$out"
+        exit 0
+        ;;
+    https://gh-proxy.com/*/install.sh)
+        printf '#!/bin/bash\necho U10_INSTALL_OK\n' > "\$out"
+        exit 0
+        ;;
+    *) exit 22 ;;
+esac
+EOF
+chmod +x "$u10_bin/curl"
+u10_boot_out="$(PATH="$u10_bin:$PATH" sh ./boot.sh 2>&1)" || fail "U10 boot.sh execution failed: $u10_boot_out"
+[ "$u10_boot_out" = "U10_INSTALL_OK" ] || fail "U10 unexpected boot.sh output: $u10_boot_out"
+# 模拟精简 Alpine（无 curl，只有 wget + apk）：先验证 wget-only 路径，再验证 wget 失败后自动 apk 装 curl 再重试
+u10_alp="$tmp/u10-alpine"
+mkdir -p "$u10_alp"
+for _cmd in sh mktemp rm head grep id cat chmod; do
+    _p="$(command -v "$_cmd" 2>/dev/null || true)"
+    [ -n "$_p" ] && ln -sf "$_p" "$u10_alp/$_cmd"
+done
+cat > "$u10_alp/wget" <<'EOF'
+#!/bin/sh
+out=""
+url=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -qO|-O) out="$2"; shift 2 ;;
+        -T) shift 2 ;;
+        -*) shift ;;
+        *) url="$1"; shift ;;
+    esac
+done
+case "$url" in
+    https://raw.githubusercontent.com/*/boot.sh)
+        printf '#!/bin/sh\necho U10_WGET_OK\n' > "$out"
+        exit 0
+        ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x "$u10_alp/wget"
+u10_wget_out="$(PATH="$u10_alp" sh -c "$u10_cmd" 2>&1)" || fail "U10 wget-only one-liner failed: $u10_wget_out"
+[ "$u10_wget_out" = "U10_WGET_OK" ] || fail "U10 unexpected wget-only output: $u10_wget_out"
+# 再模拟 wget 无法走 HTTPS（缺 ca-certificates/ssl_client），验证自动调 apk 装 curl 后重试成功
+printf '#!/bin/sh\nexit 1\n' > "$u10_alp/wget"
+cat > "$u10_alp/apk" <<EOF
+#!/bin/sh
+cat > "$u10_alp/curl" <<'CUREOF'
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -o) out="\$2"; shift 2 ;;
+        -m) shift 2 ;;
+        *) shift ;;
+    esac
+done
+printf '#!/bin/sh\necho U10_APK_RECOVERY_OK\n' > "\$out"
+exit 0
+CUREOF
+chmod +x "$u10_alp/curl"
+exit 0
+EOF
+chmod +x "$u10_alp/apk"
+u10_apk_out="$(PATH="$u10_alp" sh -c "$u10_cmd" 2>&1)" || fail "U10 apk fallback one-liner failed: $u10_apk_out"
+[ "$u10_apk_out" = "U10_APK_RECOVERY_OK" ] || fail "U10 unexpected apk fallback output: $u10_apk_out"
 
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint

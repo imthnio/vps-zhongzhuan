@@ -153,9 +153,9 @@ acquire_lock() {
     lock_parent="$(dirname "$lock_file")"
     mkdir -p "$lock_parent" 2>/dev/null || { say_err "无法创建锁文件目录：${lock_parent}"; return 1; }
     if command -v flock >/dev/null 2>&1; then
-        exec 9>"$lock_file" 2>/dev/null || { say_err "无法创建锁文件：$lock_file"; return 1; }
+        { exec 9>"$lock_file"; } 2>/dev/null || { say_err "无法创建锁文件：$lock_file"; return 1; }
         if ! flock -n 9 2>/dev/null; then
-            exec 9>&- 2>/dev/null || true
+            { exec 9>&-; } 2>/dev/null || true
             say_err "另一个 zhuanfa 会话正在运行（锁：${lock_file}），请稍后再试"
             return 2
         fi
@@ -186,7 +186,7 @@ acquire_lock() {
 release_lock() {
     if [ -n "${LOCK_FD:-}" ]; then
         flock -u "$LOCK_FD" 2>/dev/null || true
-        exec 9>&- 2>/dev/null || true
+        { exec 9>&-; } 2>/dev/null || true
         LOCK_FD=""
     fi
     if [ -n "${LOCK_DIR:-}" ]; then

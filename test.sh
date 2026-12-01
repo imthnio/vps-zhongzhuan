@@ -888,11 +888,15 @@ printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|
 # F36：EXIT/INT/TERM trap 已注册，清理函数可调且真的清掉登记文件
 (
     source ./install.sh
-    trap -p EXIT | grep -q 'cleanup_temp_files' || exit 1
-    trap -p INT | grep -q 'exit 130' || exit 1
-    trap -p TERM | grep -q 'exit 143' || exit 1
+    # 不用管道：Bash 3.2 管道左侧在子 shell 中会清空 trap -p 输出，重定向到文件在 Bash 3.2~5.x 均准确
+    trap -p EXIT > "$tmp/f36.traps"
+    grep -q 'cleanup_temp_files' "$tmp/f36.traps" || exit 1
+    trap -p INT > "$tmp/f36.traps"
+    grep -q 'exit 130' "$tmp/f36.traps" || exit 1
+    trap -p TERM > "$tmp/f36.traps"
+    grep -q 'exit 143' "$tmp/f36.traps" || exit 1
     declare -F register_cleanup unregister_cleanup cleanup_temp_files >/dev/null || exit 1
-    f36_file="$(mktemp)"
+    f36_file="$(make_temp_file)"
     register_cleanup "$f36_file"
     cleanup_temp_files
     [ ! -e "$f36_file" ] || exit 1
@@ -1106,14 +1110,30 @@ grep -q -- '-D INPUT -p tcp --dport 10000 -j ACCEPT' "$f17_log" || fail 'F17 leg
 case "$f17_out" in *"无备注"*) ;; *) fail "F17 legacy fallback gave no un-commented warning: $f17_out" ;; esac
 if grep -q '^10000|' "$FIREWALL_FILE"; then fail 'F17 legacy record kept after successful close'; fi
 
-# F21: 两次 acquire，第二次失败；释放后能再拿；缺 flock 时明确报错
+# F21: 两次 acquire，第二次失败；释放后能再拿；缺 flock 时自动退回原子 mkdir 目录锁（仍防并发、死进程锁自动回收）
 acquire_lock "$tmp/f21.lock" || fail 'F21 first acquire failed'
-if ( unset LOCK_FD; acquire_lock "$tmp/f21.lock" >/dev/null 2>&1 ); then fail 'F21 second acquire succeeded despite held lock'; fi
+if ( unset LOCK_FD LOCK_DIR; acquire_lock "$tmp/f21.lock" >/dev/null 2>&1 ); then fail 'F21 second acquire succeeded despite held lock'; fi
 release_lock || fail 'F21 release failed'
 acquire_lock "$tmp/f21.lock" || fail 'F21 re-acquire after release failed'
 release_lock
-if ( PATH=/nonexistent-dir acquire_lock "$tmp/f21b.lock" 2>"$tmp/f21.err" ); then fail 'F21 acquire succeeded without flock'; fi
-grep -q 'flock' "$tmp/f21.err" || fail 'F21 missing flock gave no flock error'
+# 无 flock 环境：用最小 PATH（保留 mkdir/rm/cat）验证 mkdir 原子锁互斥与僵尸锁自动清理
+f21_minbin="$tmp/f21_minbin"
+mkdir -p "$f21_minbin"
+for _cmd in mkdir rm cat dirname; do
+    _p="$(command -v "$_cmd" 2>/dev/null || true)"
+    [ -n "$_p" ] && ln -sf "$_p" "$f21_minbin/$_cmd"
+done
+(
+    PATH="$f21_minbin"
+    acquire_lock "$tmp/f21b.lock" || exit 1
+    if ( unset LOCK_FD LOCK_DIR; acquire_lock "$tmp/f21b.lock" >/dev/null 2>&1 ); then exit 2; fi
+    release_lock || exit 3
+    # 模拟异常崩溃留下的死 PID 锁目录，必须自动回收
+    mkdir -p "$tmp/f21b.lock.d"
+    printf '999999\n' > "$tmp/f21b.lock.d/pid"
+    acquire_lock "$tmp/f21b.lock" || exit 4
+    release_lock || exit 5
+) || fail "F21 mkdir lock fallback check failed (rc=$?)"
 
 # F32: ufw 已安装但未启用时警告一次，提示启用 ufw 或确认走 iptables
 UFW_INACTIVE_WARNED=0
@@ -1142,7 +1162,7 @@ printf '#!/bin/sh\necho realm 2.9.6\n' > "$tmp/f9-pkg-good/realm"
 printf '#!/bin/sh\necho tampered\n' > "$tmp/f9-pkg-bad/realm"
 tar -czf "$tmp/f9-good.tar.gz" -C "$tmp/f9-pkg-good" realm
 tar -czf "$tmp/f9-bad.tar.gz" -C "$tmp/f9-pkg-bad" realm
-f9_good_sha="$(sha256sum "$tmp/f9-good.tar.gz" | awk '{ print $1 }')"
+f9_good_sha="$(calc_sha256 "$tmp/f9-good.tar.gz")"
 f9_mode="ok"
 curl() {
     local _dest="" _url="" _a _prev=""
@@ -1207,7 +1227,240 @@ LISTEN_PORT=10006
 del_rule >/dev/null || fail 'P1 delete single rule'
 HOP_RANGE=
 
+# ---------- 12. 全系统 / 64MB 低内存 / 容器独立模式 / IPv6 / 降级兼容回归（U1~U12） ----------
+# U1: detect_os 识别所有主流包管理器与无包管理器场景，无 systemd/OpenRC 时自动退回 standalone 不退出
+eval "$original_detect_os"
+for _pm in apt-get apk dnf yum pacman zypper opkg xbps-install; do
+    _u1_dir="$tmp/u1_${_pm}"
+    mkdir -p "$_u1_dir"
+    printf '#!/bin/sh\nexit 0\n' > "$_u1_dir/$_pm"
+    chmod +x "$_u1_dir/$_pm"
+    (
+        PATH="$_u1_dir:/usr/bin:/bin"
+        detect_os >/dev/null 2>&1 || exit 1
+        [ "$PKG_MGR" = "$_pm" ] || exit 2
+        [ -n "$INIT_SYSTEM" ] || exit 3
+    ) || fail "U1 detect_os failed for pkg mgr: $_pm"
+done
+(
+    PATH="$tmp/emptybin"
+    detect_os >/dev/null 2>&1 || exit 1
+    [ "$PKG_MGR" = "none" ] || exit 2
+    [ "$INIT_SYSTEM" = "standalone" ] || exit 3
+) || fail 'U1 detect_os failed in minimal/no-pkgmgr/no-init environment'
+detect_os() { :; }
+
+# U2: 64MB 低内存模式：线程数限制 + realm-slim 内置 SHA256 + 优先下载 realm-slim + 版本不符绝不覆盖原文件
+MEM_TOTAL_MB=64; LOW_MEM_MODE=1
+[ "$(detect_tokio_threads)" = "1" ] || fail 'U2 64MB should set TOKIO_WORKER_THREADS=1'
+MEM_TOTAL_MB=256; LOW_MEM_MODE=0
+[ "$(detect_tokio_threads)" = "2" ] || fail 'U2 256MB should set TOKIO_WORKER_THREADS=2'
+MEM_TOTAL_MB=1024; LOW_MEM_MODE=0
+[ -z "$(detect_tokio_threads)" ] || fail 'U2 1024MB should leave TOKIO_WORKER_THREADS empty'
+for _arch in x86_64-unknown-linux-musl aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf arm-unknown-linux-musleabihf mips-unknown-linux-musl mipsel-unknown-linux-musl; do
+    [[ "$(realm_slim_pinned_sha256 "$_arch")" =~ ^[0-9a-f]{64}$ ]] || fail "U2 invalid slim sha256 for $_arch"
+done
+# 模拟 64MB 低内存机直接调 install_realm_bin：下载 realm-slim 并正确提取安装
+MEM_TOTAL_MB=64; LOW_MEM_MODE=1
+printf '#!/bin/sh\necho old-bin\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+get_realm_version() { echo "v2.9.6"; }
+u2_prefix=""
+download_realm() {
+    local dest="$3"
+    u2_prefix="${5:-realm}"
+    mkdir -p "$tmp/u2-slim-pkg"
+    printf '#!/bin/sh\nif [ "${1:-}" = "--version" ]; then echo "Realm 2.9.6"; fi\nexit 0\n' > "$tmp/u2-slim-pkg/realm-slim"
+    chmod +x "$tmp/u2-slim-pkg/realm-slim"
+    tar -czf "$dest" -C "$tmp/u2-slim-pkg" realm-slim
+}
+ask_yes() { return 0; }
+eval "$original_install_realm_bin"
+install_realm_bin >/dev/null 2>&1 || fail 'U2 install_realm_bin slim failed'
+[ "$u2_prefix" = "realm-slim" ] || fail "U2 low-mem mode did not request realm-slim (got: $u2_prefix)"
+"$BIN_PATH" --version 2>/dev/null | grep -q 'Realm 2.9.6' || fail 'U2 realm-slim binary not installed to BIN_PATH'
+# 直接调 install_realm_bin 时版本不符：必须拒绝且原 BIN_PATH 一字未改
+get_realm_version() { echo "v9.9.9"; }
+if install_realm_bin >/dev/null 2>&1; then fail 'U2 install_realm_bin accepted version mismatch'; fi
+"$BIN_PATH" --version 2>/dev/null | grep -q 'Realm 2.9.6' || fail 'U2 install_realm_bin overwrote BIN_PATH before version check'
+MEM_TOTAL_MB=0; LOW_MEM_MODE=0
+eval "$original_ask_yes"
+eval "$original_get_realm_version"
+eval "$original_download_realm"
+install_realm_bin() { printf '#!/bin/sh\necho new\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"; }
+
+# U3: 多 init 系统生成服务文件（systemd 低内存线程限制 / openrc 用 use net / standalone 真实启停生命周期）
+eval "$original_write_service"
+systemctl() { return 0; }
+rc-update() { return 0; }
+INIT_SYSTEM="systemd"; MEM_TOTAL_MB=64; LOW_MEM_MODE=1
+write_service >/dev/null 2>&1 || fail 'U3 systemd write_service failed'
+grep -q 'TOKIO_WORKER_THREADS=1' "$SYSTEMD_UNIT" || fail 'U3 systemd unit missing TOKIO_WORKER_THREADS=1 in low-mem mode'
+INIT_SYSTEM="openrc"; MEM_TOTAL_MB=64; LOW_MEM_MODE=1
+write_service >/dev/null 2>&1 || fail 'U3 openrc write_service failed'
+grep -q 'use net' "$OPENRC_INIT" || fail 'U3 openrc init should use "use net" for container compatibility'
+if grep -q 'need net' "$OPENRC_INIT"; then fail 'U3 openrc init still has fragile "need net"'; fi
+grep -q 'TOKIO_WORKER_THREADS=1' "$OPENRC_INIT" || fail 'U3 openrc init missing TOKIO_WORKER_THREADS=1'
+# standalone 真实启停测试：不 mock service_restart/stop/is_active，跑真实 realm-ctl.sh 托管后台进程
+INIT_SYSTEM="standalone"; MEM_TOTAL_MB=64; LOW_MEM_MODE=1
+STANDALONE_CTL="$CONF_DIR/realm-ctl.sh"
+printf '#!/bin/sh\nexec sleep 30\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+eval "$original_service_restart"
+eval "$original_service_stop"
+eval "$original_service_is_active"
+standalone_enable_boot() { return 0; }
+write_service >/dev/null 2>&1 || fail 'U3 standalone write_service failed'
+[ -x "$STANDALONE_CTL" ] || fail 'U3 standalone realm-ctl.sh not executable'
+service_restart >/dev/null 2>&1 || fail 'U3 standalone start failed'
+service_is_active || fail 'U3 standalone process not active after start'
+service_stop >/dev/null 2>&1 || fail 'U3 standalone stop failed'
+if service_is_active; then fail 'U3 standalone process still active after stop'; fi
+# 恢复测试 mock
+MEM_TOTAL_MB=0; LOW_MEM_MODE=0; INIT_SYSTEM="systemd"; STANDALONE_CTL=""
+printf '#!/bin/sh\nexit 0\n' > "$BIN_PATH"; chmod +x "$BIN_PATH"
+service_restart() { restart_calls=$((restart_calls + 1)); return 0; }
+service_stop() { stop_calls=$((stop_calls + 1)); return 0; }
+service_is_active() { return 0; }
+write_service() { :; }
+
+# U4: do_restart 多规则只重启一次（不按规则数循环重启触发 systemd StartLimitBurst）
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|r1\n10001|1.2.3.4|443|r2\n10003|1.2.3.4|443|r3\n10004|1.2.3.4|443|r4\n10005|1.2.3.4|443|r5\n10006|1.2.3.4|443|r6\n' > "$RULES_FILE"
+restart_calls=0
+do_restart >/dev/null 2>&1 || fail 'U4 do_restart with 6 rules failed'
+[ "$restart_calls" -eq 1 ] || fail "U4 do_restart restarted $restart_calls times for 6 rules (expected 1)"
+printf '# 格式：监听端口|目标地址|目标端口|备注\n10000|1.2.3.4|443|first\n' > "$RULES_FILE"
+
+# U5: gen_config 自动适配 IPv6 双栈与纯 IPv4
+_orig_ipv6="$(declare -f detect_ipv6_support)"
+detect_ipv6_support() { return 0; }
+gen_config || fail 'U5 gen_config ipv6 failed'
+grep -q '"ipv6_only": false' "$CONF_FILE" || fail 'U5 dual-stack config missing ipv6_only: false'
+grep -q '"listen": "\[::\]:10000"' "$CONF_FILE" || fail 'U5 dual-stack config missing [::]:10000'
+detect_ipv6_support() { return 1; }
+gen_config || fail 'U5 gen_config ipv4 failed'
+grep -q '"listen": "0.0.0.0:10000"' "$CONF_FILE" || fail 'U5 ipv4-only config missing 0.0.0.0:10000'
+eval "$_orig_ipv6"
+unset _orig_ipv6
+
+# U6: OpenVZ 缺 xt_comment 时 iptables 自动降级无备注规则；无任何防火墙工具时返回 0；nftables 正常放行/回收
+eval "$original_open_firewall"
+eval "$original_close_firewall"
+ufw() { return 1; }
+firewall-cmd() { return 1; }
+save_firewall() { return 0; }
+u6_log="$tmp/u6_ipt.log"
+: > "$u6_log"
+iptables() {
+    printf '%s\n' "$*" >> "$u6_log"
+    local a
+    for a in "$@"; do
+        [ "$a" = "--comment" ] && return 1
+    done
+    if [ "${1:-}" = -w ]; then shift 2; fi
+    case "$1" in
+        -C) return 1 ;;
+        -I|-D) return 0 ;;
+        *) return 0 ;;
+    esac
+}
+: > "$FIREWALL_FILE"
+open_firewall 10000 >/dev/null 2>&1 || fail 'U6 open_firewall failed when kernel lacks xt_comment'
+grep -q -- '-I INPUT -p tcp --dport 10000 -j ACCEPT' "$u6_log" || fail 'U6 iptables did not fall back without --comment'
+unset -f ufw firewall-cmd iptables
+# 无任何防火墙工具时（精简 64MB 小鸡）：返回 0 不报错
+(
+    PATH="$tmp/emptybin"
+    open_firewall 10000 >/dev/null 2>&1
+) || fail 'U6 open_firewall failed when no local firewall tool exists'
+# nftables 放行与回收（PATH 保留基础命令但不含 ufw/firewall-cmd/iptables）
+u6_minbin="$tmp/u6_minbin"
+mkdir -p "$u6_minbin"
+for _cmd in mkdir grep awk mktemp mv rm; do
+    _p="$(command -v "$_cmd" 2>/dev/null || true)"
+    [ -n "$_p" ] && ln -sf "$_p" "$u6_minbin/$_cmd"
+done
+u6_nft_log="$tmp/u6_nft.log"
+: > "$u6_nft_log"
+nft() {
+    printf '%s\n' "$*" >> "$u6_nft_log"
+    case "${1:-}" in
+        list)
+            if [ "${2:-}" = "ruleset" ]; then
+                printf 'table inet filter {\n}\n'
+            else
+                printf 'table inet zhuanfa {\n  chain input {\n  }\n}\n'
+            fi
+            return 0
+            ;;
+        -a)
+            printf '  tcp dport 10000 accept # handle 11\n  udp dport 10000 accept # handle 12\n'
+            return 0
+            ;;
+        add|delete) return 0 ;;
+    esac
+}
+(
+    PATH="$u6_minbin"
+    : > "$FIREWALL_FILE"
+    open_firewall 10000 >/dev/null 2>&1 || exit 1
+    grep -qxF '10000|nft|tcp' "$FIREWALL_FILE" || exit 2
+    grep -qxF '10000|nft|udp' "$FIREWALL_FILE" || exit 3
+    close_firewall 10000 >/dev/null 2>&1 || exit 4
+    if grep -q '^10000|' "$FIREWALL_FILE"; then exit 5; fi
+) || fail "U6 nftables open/close failed (rc=$?)"
+unset -f nft
+
+# U7: 无 ss 或 ss 失败时，port_is_listening 与 port_holder 自动降级到 netstat
+u7_bin="$tmp/u7_netstat"
+mkdir -p "$u7_bin"
+for _cmd in awk grep printf; do
+    _p="$(command -v "$_cmd" 2>/dev/null || true)"
+    [ -n "$_p" ] && ln -sf "$_p" "$u7_bin/$_cmd"
+done
+cat > "$u7_bin/netstat" <<'EOF'
+#!/bin/sh
+printf 'tcp        0      0 0.0.0.0:10000           0.0.0.0:*               LISTEN      123/realm\n'
+EOF
+chmod +x "$u7_bin/netstat"
+(
+    unset -f ss 2>/dev/null || true
+    PATH="$u7_bin"
+    port_is_listening 10000 || exit 1
+    [ -n "$(port_holder 10000)" ] || exit 2
+) || fail "U7 netstat fallback failed (rc=$?)"
+
+# U8: 缺 curl 时 download_realm 自动降级到 wget
+u8_bin="$tmp/u8_wget"
+mkdir -p "$u8_bin"
+for _cmd in tar gzip grep awk sha256sum shasum openssl tail head cp rm; do
+    _p="$(command -v "$_cmd" 2>/dev/null || true)"
+    [ -n "$_p" ] && ln -sf "$_p" "$u8_bin/$_cmd"
+done
+cat > "$u8_bin/wget" <<EOF
+#!/bin/sh
+out=""
+while [ \$# -gt 0 ]; do
+    if [ "\$1" = "-O" ]; then out="\$2"; shift 2; continue; fi
+    shift
+done
+cp "$tmp/f9-good.tar.gz" "\$out"
+EOF
+chmod +x "$u8_bin/wget"
+(
+    PATH="$u8_bin"
+    download_realm v2.9.6 x86_64-unknown-linux-musl "$tmp/u8-dl.tar.gz" "$f9_good_sha" >/dev/null 2>&1
+) || fail 'U8 download_realm wget fallback failed'
+
+# U9: write_hop_script 含 OpenVZ 无 addrtype 降级逻辑
+printf '10000|20000|50000\n' > "$HOP_FILE"
+write_hop_script || fail 'U9 write_hop_script failed'
+grep -q -- '-I PREROUTING 1 -p udp -j ZHUANFA_HOP' "$HOP_SCRIPT" || fail 'U9 hop.sh missing non-addrtype fallback'
+
+# U10: README.md 一键运行命令必须通过 POSIX sh -n 语法校验
+u10_cmd="$(awk '/^```bash/{f=1;next}/^```/{f=0}f' ./README.md)"
+[ -n "$u10_cmd" ] || fail 'U10 README.md one-liner missing'
+printf '%s\n' "$u10_cmd" | sh -n || fail 'U10 README.md one-liner failed sh -n'
+
 # F38 README checks removed 2026-11-29: user deleted the non-interactive + Hysteria2
 # sections from README.md, so these content checks no longer apply. The P1 hint
 # behavior (quoted-string ports) is still covered by the P1 test above (add_rule output).
-printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40)\n' 
+printf 'PASS: validation, rules, rollback, EOF, port ownership, firewall, hop rollback, discrete hop ports, shortcut, upgrade recovery, hop batch1 (F1 F2 F3 F4 F7 F10 F11 F23 F24 F25 F26 F27 F28), install batch2 (F5 F8 F12 F13 F18 F19 F20 F29 F30 F31 F33 F34 F35 F36 F37 F39), firewall batch3 (F6 F14 F15 F16 F17 F21 F32 F9 P1), prompts (F40), universal/64MB/multi-OS (U1-U10)\n' 
